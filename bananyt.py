@@ -393,6 +393,10 @@ class Recorder:
         self._audio_rate = 44100
         self.output_path = None
         self._temp_video = None
+        self._camera = None
+        self._capture_backend = "mss"
+        self._pending_frame = None
+        self.frames_dropped = 0
 
     @property
     def elapsed(self):
@@ -401,24 +405,82 @@ class Recorder:
         end = self._pause_started or time.time()
         return max(0.0, end - self.started_at - self.paused_total)
 
-    def start(self, output_path, use_microphone=True):
-        import imageio
+    def _open_capture(self):
+        """DXGI (dxcam) na Windows, mss jako awaryjny.
+
+        mss na Windows kopiuje ekran przez GDI/BitBlt. Przy pełnoekranowej
+        grze GPU (np. Minecraft) BitBlt potrafi zwracać w kółko tę samą
+        pierwszą klatkę: film ma 30 fps, ale obraz stoi w miejscu aż do
+        outro. Desktop Duplication (DXGI) widzi prawdziwe klatki gry.
+        """
+        if sys.platform == "win32":
+            try:
+                import dxcam
+                camera = dxcam.create(output_color="RGB", max_buffer_len=120)
+                camera.start(target_fps=FPS, video_mode=True)
+                first = camera.get_latest_frame()
+                if first is None or getattr(first, "ndim", 0) != 3:
+                    raise RuntimeError("dxcam nie zwrócił klatki")
+                height, width = first.shape[:2]
+                width -= width % 2
+                height -= height % 2
+                self._camera = camera
+                self._capture_backend = "dxgi"
+                self._pending_frame = first[:height, :width].copy()
+                return width, height
+            except Exception as exc:
+                log(f"DXGI niedostępne, przełączam na mss: {exc}")
+                try:
+                    if 'camera' in locals() and camera is not None:
+                        camera.stop()
+                except Exception:
+                    pass
+                self._camera = None
         import mss
-        self.output_path = Path(output_path)
-        self.output_path.parent.mkdir(parents=True, exist_ok=True)
-        self._temp_video = self.output_path.with_suffix(".tmp.mp4")
         with mss.mss() as sct:
             monitor = sct.monitors[1]
         width = monitor["width"] - monitor["width"] % 2
         height = monitor["height"] - monitor["height"] % 2
-        self._size = (width, height)
         self._monitor = dict(monitor, width=width, height=height)
+        self._capture_backend = "mss"
+        self._pending_frame = None
+        return width, height
+
+    def _enqueue(self, frame):
+        try:
+            self._queue.put_nowait(frame)
+        except queue.Full:
+            # Przy przeciążeniu wyrzucamy najstarszą klatkę, nie najnowszą,
+            # żeby film nie zostawał w tyle za grą.
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                pass
+            self.frames_dropped += 1
+            try:
+                self._queue.put_nowait(frame)
+            except queue.Full:
+                pass
+
+    def start(self, output_path, use_microphone=True):
+        import imageio
+        self.output_path = Path(output_path)
+        self.output_path.parent.mkdir(parents=True, exist_ok=True)
+        self._temp_video = self.output_path.with_suffix(".tmp.mp4")
+        while not self._queue.empty():
+            self._queue.get_nowait()
+        width, height = self._open_capture()
+        self._size = (width, height)
+        # ultrafast + crf 23: na słabszym laptopie enkoder nie zjada CPU
+        # potrzebnego grze i klatki nie wypadają przy nagrywaniu Minecrafta.
         self._writer = imageio.get_writer(
-            str(self._temp_video), fps=FPS, codec="libx264", quality=8,
+            str(self._temp_video), fps=FPS, codec="libx264", quality=7,
             macro_block_size=2,
-            ffmpeg_params=["-pix_fmt", "yuv420p", "-preset", "veryfast",
-                           "-crf", "20", "-movflags", "+faststart"])
+            ffmpeg_params=["-pix_fmt", "yuv420p", "-preset", "ultrafast",
+                           "-tune", "zerolatency", "-crf", "23",
+                           "-movflags", "+faststart"])
         self.frames_written = 0
+        self.frames_dropped = 0
         self.paused_total = 0.0
         self._pause_started = None
         self._stop_flag.clear()
@@ -433,7 +495,8 @@ class Recorder:
             target=self._write_loop, daemon=True)
         self._capture_thread.start()
         self._write_thread.start()
-        log(f"Start nagrywania {width}x{height} -> {self.output_path}")
+        log(f"Start nagrywania {width}x{height} ({self._capture_backend}) "
+            f"-> {self.output_path}")
 
     def _start_microphone(self):
         try:
@@ -454,8 +517,26 @@ class Recorder:
             log(f"Mikrofon niedostępny, nagrywam bez dźwięku: {exc}")
 
     def _capture_loop(self):
-        import mss
         import numpy as np
+        width, height = self._size
+        if self._capture_backend == "dxgi" and self._camera is not None:
+            try:
+                if self._pending_frame is not None:
+                    self._enqueue(self._pending_frame)
+                    self._pending_frame = None
+                while not self._stop_flag.is_set():
+                    frame = self._camera.get_latest_frame()
+                    if frame is None:
+                        continue
+                    if self.state == "paused":
+                        continue  # pauza wycina czas z filmu
+                    self._enqueue(np.ascontiguousarray(
+                        frame[:height, :width, :3]))
+            except Exception:
+                if not self._stop_flag.is_set():
+                    log("Błąd przechwytywania DXGI:\n" + traceback.format_exc())
+            return
+        import mss
         interval = 1.0 / FPS
         next_t = time.time()
         with mss.mss() as sct:
@@ -466,10 +547,7 @@ class Recorder:
                     continue
                 shot = sct.grab(self._monitor)
                 frame = np.asarray(shot)[:, :, :3][:, :, ::-1]  # BGRA -> RGB
-                try:
-                    self._queue.put_nowait(np.ascontiguousarray(frame))
-                except queue.Full:
-                    pass  # klatka zgubiona przy przeciążeniu, nagranie trwa dalej
+                self._enqueue(np.ascontiguousarray(frame))
                 next_t += interval
                 delay = next_t - time.time()
                 if delay > 0:
@@ -508,6 +586,11 @@ class Recorder:
     def _finish(self, settings, done_callback):
         try:
             self._stop_flag.set()
+            if self._camera is not None:
+                try:
+                    self._camera.stop()
+                except Exception:
+                    pass
             # Poczekaj, aż wątki nagrywania naprawdę skończą pisać klatki.
             # Dopiero potem doklejaj outro, żeby dwa wątki nie pisały do
             # tego samego pliku MP4 naraz.
@@ -548,7 +631,8 @@ class Recorder:
             final = self._mux_audio()
             self.state = "idle"
             self.started_at = None
-            log(f"Gotowe: {final} ({self.frames_written} klatek)")
+            log(f"Gotowe: {final} ({self.frames_written} klatek, "
+                f"zgubione {self.frames_dropped}, {self._capture_backend})")
             done_callback(str(final), None)
         except Exception as exc:
             log("Błąd kończenia nagrania:\n" + traceback.format_exc())
@@ -990,6 +1074,10 @@ def self_test():
     Image.fromarray(frames[-1]).save(buffer, format="PNG")
     assert buffer.tell() > 1000, "klatka outro nie koduje się do PNG"
 
+    recorder = Recorder(lambda _t: None)
+    assert recorder._capture_backend == "mss"
+    recorder._enqueue("a")
+    assert recorder._queue.get_nowait() == "a"
     print("BananYT self-test: OK bindy, ustawienia, outro 5 s")
     return 0
 
