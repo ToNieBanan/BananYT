@@ -977,26 +977,20 @@ def self_test():
                         {k: False for k, _ in OUTRO_ELEMENTS})
     assert empty.shape == (360, 640, 3)
 
-    # zapis prawdziwego MP4 z outro (jak po stopie nagrania)
-    try:
-        import imageio
-        with tempfile.TemporaryDirectory() as tmp:
-            out = Path(tmp) / "test.mp4"
-            writer = imageio.get_writer(str(out), fps=FPS, codec="libx264",
-                                        macro_block_size=2,
-                                        ffmpeg_params=["-pix_fmt", "yuv420p"])
-            for i in range(15):
-                writer.append_data(outro_frame(i / FPS, 320, 180, "Test", "", elements))
-            writer.close()
-            assert out.stat().st_size > 5000, "MP4 za mały"
-            reader = imageio.get_reader(str(out))
-            frames = sum(1 for _ in reader)
-            reader.close()
-            assert frames >= 14, f"za mało klatek w MP4: {frames}"
-    except ImportError:
-        print("BananYT self-test: pomijam test MP4 (brak imageio)")
+    # UWAGA: self-test NIE odpala ffmpeg ani żadnego podprocesu i nie otwiera
+    # GUI. W okienkowym exe PyInstallera (bez konsoli) podproces ffmpeg
+    # potrafił wisieć w nieskończoność, a CI czekało na niego ponad 9 minut.
+    # Zamiast zapisu MP4 sprawdzamy klatki outro w pamięci i kodowanie PNG.
+    import io
+    frames = [outro_frame(i / FPS, 320, 180, "Test", "", elements)
+              for i in range(15)]
+    assert all(f.shape == (180, 320, 3) for f in frames)
+    assert not np.array_equal(frames[0], frames[-1]), "outro się nie animuje"
+    buffer = io.BytesIO()
+    Image.fromarray(frames[-1]).save(buffer, format="PNG")
+    assert buffer.tell() > 1000, "klatka outro nie koduje się do PNG"
 
-    print("BananYT self-test: OK bindy, ustawienia, outro 5 s, MP4")
+    print("BananYT self-test: OK bindy, ustawienia, outro 5 s")
     return 0
 
 
