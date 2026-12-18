@@ -69,6 +69,25 @@ def app_dir():
     return Path(__file__).resolve().parent
 
 
+def resource_path(name):
+    """Plik dołączony do programu (ikona PNG/ICO).
+
+    W exe PyInstaller wypakowuje --add-data do folderu tymczasowego
+    sys._MEIPASS, a nie obok exe, więc szukamy najpierw tam,
+    potem obok programu / skryptu.
+    """
+    candidates = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / name)
+    candidates.append(app_dir() / name)
+    candidates.append(Path(__file__).resolve().parent / name)
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    return candidates[0]
+
+
 def settings_path():
     base = os.environ.get("APPDATA") or str(Path.home() / ".config")
     folder = Path(base) / APP_NAME
@@ -587,12 +606,28 @@ def run_gui():
     root.geometry(f"{win_w}x{win_h}")
     root.minsize(520, 480)
     root.configure(bg=BG)
-    ico = app_dir() / "bananyt.ico"
+    # Ikona okna i paska zadań: ICO (Windows) + PNG (wyraźna, też w exe,
+    # bo pliki są dołączone przez PyInstaller --add-data).
+    ico = resource_path("bananyt.ico")
     if ico.exists():
         try:
-            root.iconbitmap(str(ico))
+            root.iconbitmap(default=str(ico))
         except Exception:
-            pass
+            try:
+                root.iconbitmap(str(ico))
+            except Exception:
+                pass
+    icon_image = None
+    png = resource_path("bananyt.png")
+    if png.exists():
+        try:
+            from PIL import Image, ImageTk
+            icon_image = ImageTk.PhotoImage(
+                Image.open(png).convert("RGBA").resize((96, 96), Image.LANCZOS))
+            root.iconphoto(True, icon_image)
+        except Exception:
+            icon_image = None
+    root._bananyt_icon = icon_image  # trzymamy referencję, inaczej Tk ją zgubi
 
     status_var = tk.StringVar(value="Gotowy do nagrywania")
     timer_var = tk.StringVar(value="00:00")
@@ -620,11 +655,25 @@ def run_gui():
     header = tk.Canvas(root, height=110, bg=BG, highlightthickness=0)
     header.pack(fill="x")
     header.create_rectangle(0, 0, 900, 110, fill="#171b3d", outline="")
-    header.create_oval(28, 22, 94, 88, fill=RED, outline=ACCENT, width=4)
-    header.create_polygon(52, 38, 52, 72, 80, 55, fill="white", outline="")
-    header.create_text(112, 38, text="BananYT", anchor="w", fill=FG,
+    # Duża, wyraźna ikona BananYT (banan + przycisk play) w nagłówku.
+    header_icon = None
+    if png.exists():
+        try:
+            from PIL import Image, ImageTk
+            # Przycinamy puste marginesy ikony, żeby banan był duży i wyraźny.
+            cropped = Image.open(png).convert("RGBA").crop((70, 160, 985, 840))
+            header_icon = ImageTk.PhotoImage(
+                cropped.resize((112, 81), Image.LANCZOS))
+            header.create_image(8, 14, image=header_icon, anchor="nw")
+        except Exception:
+            header_icon = None
+    header._bananyt_icon = header_icon  # referencja przeciw garbage collection
+    if header_icon is None:  # awaryjnie rysowane logo, gdyby brakło pliku
+        header.create_oval(28, 22, 94, 88, fill=RED, outline=ACCENT, width=4)
+        header.create_polygon(52, 38, 52, 72, 80, 55, fill="white", outline="")
+    header.create_text(132, 38, text="BananYT", anchor="w", fill=FG,
                        font=("Segoe UI", 30, "bold"))
-    header.create_text(114, 76, text="Super nagrywacz ekranu • bez znaków na filmie",
+    header.create_text(134, 76, text="Super nagrywacz ekranu • bez znaków na filmie",
                        anchor="w", fill=MUTED, font=("Segoe UI", 11))
 
     # przewijalny obszar z kartami (kółko myszy + pasek po prawej),
@@ -886,6 +935,18 @@ def self_test():
     assert bind_conflict(default_binds, "pause", "F9") == "start"
     assert bind_conflict(default_binds, "pause", "F10") is None
     assert bind_conflict(default_binds, "stop", "F8") is None
+
+    # ikona programu: PNG do GUI/okna i ICO do exe muszą być dołączone
+    from PIL import Image
+    icon_png = resource_path("bananyt.png")
+    icon_ico = resource_path("bananyt.ico")
+    assert icon_png.exists(), f"brak ikony PNG: {icon_png}"
+    assert icon_ico.exists(), f"brak ikony ICO: {icon_ico}"
+    with Image.open(icon_png) as img:
+        assert img.size[0] >= 256 and img.size[1] >= 256, img.size
+    with Image.open(icon_ico) as img:
+        sizes = img.info.get("sizes") or {img.size}
+        assert (256, 256) in sizes and (32, 32) in sizes, sizes
 
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "ustawienia.json"
