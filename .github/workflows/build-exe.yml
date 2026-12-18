@@ -23,13 +23,22 @@ jobs:
       - name: Install dependencies
         run: pip install pyinstaller==6.11.1 numpy==1.26.4 Pillow==10.4.0 mss==9.0.1 imageio==2.36.0 imageio-ffmpeg==0.5.1 sounddevice==0.5.1
       - name: Self-test
+        timeout-minutes: 3
         run: python bananyt.py --self-test
       - name: Build exe
         run: pyinstaller --onefile --windowed --name BananYT --icon bananyt.ico --add-data "bananyt.ico;." --add-data "bananyt.png;." --collect-all imageio_ffmpeg --collect-all sounddevice bananyt.py
       - name: Test exe launch
+        timeout-minutes: 3
         shell: pwsh
         run: |
-          $p = Start-Process -FilePath dist/BananYT.exe -ArgumentList '--self-test' -PassThru -Wait
+          # Bez -Wait: Start-Process -Wait czeka też na procesy potomne,
+          # więc jeden wiszący podproces blokował krok w nieskończoność.
+          $p = Start-Process -FilePath dist/BananYT.exe -ArgumentList '--self-test' -PassThru
+          if (-not $p.WaitForExit(120000)) {
+            try { $p.Kill() } catch {}
+            throw "exe self-test timeout after 120 s"
+          }
+          $p.Refresh()
           if ($p.ExitCode -ne 0) { throw "exe self-test failed: $($p.ExitCode)" }
           if ((Get-Item dist/BananYT.exe).Length -lt 10MB) { throw "exe too small" }
       - name: Publish to Releases v1.0
