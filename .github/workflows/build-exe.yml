@@ -2,6 +2,9 @@ name: Build BananYT.exe
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'android/**'
+      - '.github/workflows/build-apk.yml'
   workflow_dispatch:
 permissions:
   contents: write
@@ -37,9 +40,15 @@ jobs:
           files: dist/BananYT.exe
           body: |
             BananYT — super nagrywacz ekranu z animowanym outro 🍌🎬
-            Pobierz BananYT.exe i uruchom, nic nie trzeba instalować.
+
+            💻 Komputer: pobierz BananYT.exe i uruchom, nic nie trzeba instalować.
             Ustaw bindy start / pauza / wznowienie / stop, wpisz nick,
             wybierz grafikę kanału i zaznacz elementy outro.
+            Film MP4 zapisuje się w Wideo\BananYT.
+
+            📱 Telefon: pobierz BananYT.apk i zainstaluj. W aplikacji kliknij
+            „Dodaj kafelek BananYT”, żeby mieć przycisk nagrywania u góry ekranu,
+            tam gdzie Wi-Fi i Bluetooth. Film zapisuje się w Filmy/BananYT.
+
             Po stopie program sam dokleja 5-sekundowe outro
-            „Subskrybuj po więcej!”. Film MP4 zapisuje się w Wideo\BananYT.
-            Na nagraniu nie ma żadnych znaków.
+            „Subskrybuj po więcej!”. Na nagraniu nie ma żadnych znaków.

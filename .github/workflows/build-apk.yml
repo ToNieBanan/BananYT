@@ -1,0 +1,66 @@
+name: Build BananYT.apk
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'android/**'
+      - '.github/workflows/build-apk.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: bananyt-apk-build
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - name: Install Android SDK 34
+        run: sdkmanager "platforms;android-34" "build-tools;34.0.0"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Build APK
+        working-directory: android
+        run: gradle assembleRelease --stacktrace
+      - name: Verify APK
+        run: |
+          APK=android/app/build/outputs/apk/release/app-release.apk
+          test -f "$APK"
+          SIZE=$(stat -c%s "$APK")
+          echo "APK size: $SIZE"
+          if [ "$SIZE" -lt 50000 ]; then echo "APK za mały"; exit 1; fi
+          AAPT=$(ls "$ANDROID_HOME"/build-tools/*/aapt | sort -V | tail -1)
+          "$AAPT" dump badging "$APK" | head -5
+          "$AAPT" dump badging "$APK" | grep -q "package: name='pl.toniebanan.bananyt'"
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          "$APKSIGNER" verify "$APK"
+          cp "$APK" BananYT.apk
+      - name: Publish to Releases v1.0
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0
+          name: BananYT v1.0
+          files: BananYT.apk
+          body: |
+            BananYT — super nagrywacz ekranu z animowanym outro 🍌🎬
+
+            💻 Komputer: pobierz BananYT.exe i uruchom, nic nie trzeba instalować.
+            Ustaw bindy start / pauza / wznowienie / stop, wpisz nick,
+            wybierz grafikę kanału i zaznacz elementy outro.
+
+            📱 Telefon: pobierz BananYT.apk i zainstaluj (Android zapyta o zgodę
+            na instalowanie z tego źródła). W aplikacji kliknij
+            „Dodaj kafelek BananYT”, żeby mieć przycisk nagrywania u góry ekranu,
+            tam gdzie Wi-Fi i Bluetooth. Jedno kliknięcie kafelka = start,
+            drugie = stop. Film zapisuje się w Filmy/BananYT.
+
+            Po stopie program sam dokleja 5-sekundowe outro
+            „Subskrybuj po więcej!”. Na nagraniu nie ma żadnych znaków.
