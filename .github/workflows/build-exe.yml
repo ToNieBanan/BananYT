@@ -1,0 +1,45 @@
+name: Build BananYT.exe
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: bananyt-build
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install dependencies
+        run: pip install pyinstaller==6.11.1 numpy==1.26.4 Pillow==10.4.0 mss==9.0.1 imageio==2.36.0 imageio-ffmpeg==0.5.1 sounddevice==0.5.1
+      - name: Self-test
+        run: python bananyt.py --self-test
+      - name: Build exe
+        run: pyinstaller --onefile --windowed --name BananYT --icon bananyt.ico --add-data "bananyt.ico;." --collect-all imageio_ffmpeg --collect-all sounddevice bananyt.py
+      - name: Test exe launch
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath dist/BananYT.exe -ArgumentList '--self-test' -PassThru -Wait
+          if ($p.ExitCode -ne 0) { throw "exe self-test failed: $($p.ExitCode)" }
+          if ((Get-Item dist/BananYT.exe).Length -lt 10MB) { throw "exe too small" }
+      - name: Publish to Releases v1.0
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0
+          name: BananYT v1.0
+          files: dist/BananYT.exe
+          body: |
+            BananYT — super nagrywacz ekranu z animowanym outro 🍌🎬
+            Pobierz BananYT.exe i uruchom, nic nie trzeba instalować.
+            Ustaw bindy start / pauza / wznowienie / stop, wpisz nick,
+            wybierz grafikę kanału i zaznacz elementy outro.
+            Po stopie program sam dokleja 5-sekundowe outro
+            „Subskrybuj po więcej!”. Film MP4 zapisuje się w Wideo\BananYT.
+            Na nagraniu nie ma żadnych znaków.
