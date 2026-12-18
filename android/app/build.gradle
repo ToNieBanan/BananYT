@@ -1,0 +1,37 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'pl.toniebanan.bananyt'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'pl.toniebanan.bananyt'
+        minSdk 26
+        targetSdk 34
+        versionCode 1
+        versionName '1.0'
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            shrinkResources false
+            // Podpis debug: APK da się zainstalować od razu po pobraniu z Releases.
+            // Uwaga: klucz debug w CI zmienia się między buildami, więc przy
+            // aktualizacji może być potrzebne odinstalowanie starej wersji.
+            signingConfig signingConfigs.debug
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+// Brak zależności zewnętrznych — MediaProjection, TileService, MediaCodec
+// i MediaMuxer są w frameworku Androida.
+dependencies {
+}
