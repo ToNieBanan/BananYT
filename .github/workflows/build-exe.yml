@@ -21,12 +21,12 @@ jobs:
         with:
           python-version: '3.11'
       - name: Install dependencies
-        run: pip install pyinstaller==6.11.1 numpy==1.26.4 Pillow==10.4.0 mss==9.0.1 imageio==2.36.0 imageio-ffmpeg==0.5.1 sounddevice==0.5.1
+        run: pip install pyinstaller==6.11.1 numpy==1.26.4 Pillow==10.4.0 mss==9.0.1 imageio==2.36.0 imageio-ffmpeg==0.5.1 sounddevice==0.5.1 dxcam==0.3.0
       - name: Self-test
         timeout-minutes: 3
         run: python bananyt.py --self-test
       - name: Build exe
-        run: pyinstaller --onefile --windowed --name BananYT --icon bananyt.ico --add-data "bananyt.ico;." --add-data "bananyt.png;." --collect-all imageio_ffmpeg --collect-all sounddevice bananyt.py
+        run: pyinstaller --onefile --windowed --name BananYT --icon bananyt.ico --add-data "bananyt.ico;." --add-data "bananyt.png;." --collect-all imageio_ffmpeg --collect-all sounddevice --collect-all dxcam bananyt.py
       - name: Test exe launch
         timeout-minutes: 3
         shell: pwsh
