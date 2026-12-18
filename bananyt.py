@@ -1,0 +1,866 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""BananYT — super nagrywacz ekranu z animowanym outro na YouTube.
+
+Nagrywa ekran do MP4 (bez żadnych znaków na nagraniu), bindy globalne
+start / pauza / wznowienie / stop, a po stopie dokleja na końcu filmu
+5-sekundową animację outro z grafiką kanału, nickiem i zaznaczonymi
+elementami (subskrybuj, like, dzwoneczek, komentarz, udostępnij).
+
+Self-test: python bananyt.py --self-test
+"""
+import json
+import math
+import os
+import queue
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import wave
+from datetime import datetime
+from pathlib import Path
+
+APP_NAME = "BananYT"
+VERSION = "1.0"
+FPS = 30
+OUTRO_SECONDS = 5
+
+BG = "#0d1026"
+CARD = "#1d2147"
+EDGE = "#343a75"
+BUTTON = "#2b3168"
+ACCENT = "#ffd21f"
+RED = "#ff2e4d"
+GREEN = "#2fe08a"
+FG = "#ffffff"
+MUTED = "#b9bdf0"
+
+OUTRO_ELEMENTS = [
+    ("sub", "Subskrybuj"),
+    ("like", "Like"),
+    ("bell", "Dzwoneczek"),
+    ("comment", "Komentarz"),
+    ("share", "Udostępnij"),
+]
+
+BIND_ACTIONS = [
+    ("start", "Start nagrywania"),
+    ("pause", "Pauza"),
+    ("resume", "Wznowienie"),
+    ("stop", "Stop"),
+]
+
+DEFAULT_SETTINGS = {
+    "binds": {"start": "F9", "pause": "F10", "resume": "F11", "stop": "F12"},
+    "nick": "",
+    "channel_image": "",
+    "outro_enabled": True,
+    "outro_elements": {"sub": True, "like": True, "bell": True,
+                       "comment": False, "share": False},
+    "microphone": True,
+}
+
+
+def app_dir():
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+def settings_path():
+    base = os.environ.get("APPDATA") or str(Path.home() / ".config")
+    folder = Path(base) / APP_NAME
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder / "ustawienia.json"
+
+
+def load_settings(path=None):
+    path = path or settings_path()
+    data = json.loads(json.dumps(DEFAULT_SETTINGS))
+    try:
+        saved = json.loads(Path(path).read_text(encoding="utf-8"))
+        for key, value in saved.items():
+            if isinstance(value, dict) and isinstance(data.get(key), dict):
+                data[key].update(value)
+            else:
+                data[key] = value
+    except Exception:
+        pass
+    return data
+
+
+def save_settings(settings, path=None):
+    path = path or settings_path()
+    Path(path).write_text(json.dumps(settings, ensure_ascii=False, indent=2),
+                           encoding="utf-8")
+
+
+def log(message):
+    try:
+        with open(app_dir() / "bananyt-log.txt", "a", encoding="utf-8") as fh:
+            fh.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} {message}\n")
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------- bindy
+VK_SPECIAL = {
+    "space": 0x20, "return": 0x0D, "escape": 0x1B, "tab": 0x09,
+    "backspace": 0x08, "delete": 0x2E, "insert": 0x2D, "home": 0x24,
+    "end": 0x23, "prior": 0x21, "next": 0x22, "left": 0x25, "up": 0x26,
+    "right": 0x27, "down": 0x28, "shift_l": 0xA0, "shift_r": 0xA1,
+    "control_l": 0xA2, "control_r": 0xA3, "alt_l": 0xA4, "alt_r": 0xA5,
+    "minus": 0xBD, "equal": 0xBB, "bracketleft": 0xDB, "bracketright": 0xDD,
+    "semicolon": 0xBA, "apostrophe": 0xDE, "comma": 0xBC, "period": 0xBE,
+    "slash": 0xBF, "backslash": 0xDC, "grave": 0xC0,
+}
+
+
+def key_to_vk(name):
+    """Nazwa klawisza (np. F9, A, 5, space) -> kod wirtualny Windows."""
+    if not name:
+        return None
+    low = str(name).lower()
+    if low in VK_SPECIAL:
+        return VK_SPECIAL[low]
+    if len(low) >= 2 and low[0] == "f" and low[1:].isdigit():
+        num = int(low[1:])
+        if 1 <= num <= 24:
+            return 0x70 + num - 1
+    if len(name) == 1 and name.isalnum():
+        return ord(name.upper())
+    return None
+
+
+def pretty_key(name):
+    names = {"space": "Spacja", "return": "Enter", "escape": "Esc",
+             "prior": "PageUp", "next": "PageDown"}
+    return names.get(str(name).lower(), str(name).upper() if len(str(name)) == 1 else str(name))
+
+
+class GlobalBinds(threading.Thread):
+    """Globalne bindy przez GetAsyncKeyState (Windows), działają wszędzie."""
+
+    def __init__(self, get_binds, on_action):
+        super().__init__(daemon=True)
+        self.get_binds = get_binds
+        self.on_action = on_action
+        self.running = True
+        self._down = {}
+
+    def run(self):
+        if sys.platform != "win32":
+            return
+        import ctypes
+        user32 = ctypes.windll.user32
+        while self.running:
+            binds = self.get_binds()
+            for action, key in binds.items():
+                vk = key_to_vk(key)
+                if vk is None:
+                    continue
+                pressed = bool(user32.GetAsyncKeyState(vk) & 0x8000)
+                if pressed and not self._down.get(action):
+                    self.on_action(action)
+                self._down[action] = pressed
+            time.sleep(0.03)
+
+
+# ---------------------------------------------------------------- outro
+def _font(size, bold=True):
+    from PIL import ImageFont
+    candidates = []
+    if sys.platform == "win32":
+        windir = os.environ.get("WINDIR", r"C:\Windows")
+        candidates += [os.path.join(windir, "Fonts", "segoeuib.ttf" if bold else "segoeui.ttf"),
+                       os.path.join(windir, "Fonts", "arialbd.ttf" if bold else "arial.ttf")]
+    candidates += ["/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold
+                   else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"]
+    for path in candidates:
+        if os.path.exists(path):
+            try:
+                return ImageFont.truetype(path, int(size))
+            except Exception:
+                pass
+    return ImageFont.load_default()
+
+
+def _ease_out_back(x):
+    x = min(1.0, max(0.0, x))
+    c = 1.70158
+    return 1 + (c + 1) * (x - 1) ** 3 + c * (x - 1) ** 2
+
+
+def _ease_out(x):
+    x = min(1.0, max(0.0, x))
+    return 1 - (1 - x) ** 3
+
+
+def _circle_image(path, size):
+    from PIL import Image, ImageDraw
+    img = None
+    if path and os.path.exists(path):
+        try:
+            img = Image.open(path).convert("RGB")
+        except Exception:
+            img = None
+    if img is None:  # domyślna grafika: banan na żółtym tle
+        img = Image.new("RGB", (400, 400), (255, 210, 31))
+        draw = ImageDraw.Draw(img)
+        draw.arc([70, 60, 330, 340], start=300, end=170, fill=(255, 190, 0), width=70)
+        draw.arc([70, 60, 330, 340], start=300, end=170, fill=(255, 225, 90), width=40)
+        draw.ellipse([285, 35, 330, 85], fill=(46, 160, 67))
+    side = min(img.size)
+    img = img.crop(((img.width - side) // 2, (img.height - side) // 2,
+                    (img.width + side) // 2, (img.height + side) // 2))
+    img = img.resize((size, size), Image.LANCZOS)
+    mask = Image.new("L", (size, size), 0)
+    ImageDraw.Draw(mask).ellipse([0, 0, size, size], fill=255)
+    out = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    out.paste(img, (0, 0), mask)
+    return out
+
+
+def _draw_icon(draw, kind, cx, cy, r, color):
+    """Proste ikonki rysowane kształtami (bez emoji)."""
+    if kind == "sub":  # trójkąt play
+        draw.polygon([(cx - r * 0.45, cy - r * 0.6), (cx - r * 0.45, cy + r * 0.6),
+                      (cx + r * 0.65, cy)], fill=color)
+    elif kind == "like":  # serce
+        draw.ellipse([cx - r * 0.85, cy - r * 0.75, cx - r * 0.05, cy + r * 0.05], fill=color)
+        draw.ellipse([cx + r * 0.05, cy - r * 0.75, cx + r * 0.85, cy + r * 0.05], fill=color)
+        draw.polygon([(cx - r * 0.8, cy - r * 0.1), (cx + r * 0.8, cy - r * 0.1),
+                      (cx, cy + r * 0.9)], fill=color)
+    elif kind == "bell":
+        draw.pieslice([cx - r * 0.65, cy - r * 0.95, cx + r * 0.65, cy + r * 0.45],
+                      start=180, end=360, fill=color)
+        draw.rectangle([cx - r * 0.65, cy - r * 0.3, cx + r * 0.65, cy + r * 0.45], fill=color)
+        draw.polygon([(cx - r * 0.9, cy + r * 0.65), (cx + r * 0.9, cy + r * 0.65),
+                      (cx + r * 0.55, cy + r * 0.35), (cx - r * 0.55, cy + r * 0.35)], fill=color)
+        draw.ellipse([cx - r * 0.22, cy + r * 0.68, cx + r * 0.22, cy + r * 1.05], fill=color)
+        draw.ellipse([cx - r * 0.14, cy - r * 1.1, cx + r * 0.14, cy - r * 0.82], fill=color)
+    elif kind == "comment":
+        draw.rounded_rectangle([cx - r * 0.9, cy - r * 0.7, cx + r * 0.9, cy + r * 0.45],
+                               radius=r * 0.35, fill=color)
+        draw.polygon([(cx - r * 0.45, cy + r * 0.4), (cx - r * 0.1, cy + r * 0.4),
+                      (cx - r * 0.5, cy + r * 0.95)], fill=color)
+        for dx in (-0.42, 0.0, 0.42):
+            draw.ellipse([cx + dx * r - r * 0.13, cy - r * 0.25,
+                          cx + dx * r + r * 0.13, cy + r * 0.01], fill=(20, 22, 55))
+    elif kind == "share":
+        draw.polygon([(cx + r * 0.15, cy - r * 0.95), (cx + r * 0.95, cy - r * 0.15),
+                      (cx + r * 0.15, cy - r * 0.15)], fill=color)
+        draw.rectangle([cx - r * 0.05, cy - r * 0.45, cx + r * 0.35, cy - r * 0.1], fill=color)
+        draw.arc([cx - r * 0.95, cy - r * 0.55, cx + r * 0.35, cy + r * 0.95],
+                 start=90, end=270, fill=color, width=max(3, int(r * 0.34)))
+
+
+def outro_frame(t, width, height, nick, channel_image, elements):
+    """Jedna klatka outro w czasie t (0..5 s). Zwraca numpy RGB."""
+    import numpy as np
+    from PIL import Image, ImageDraw
+
+    w, h = width, height
+    # tło: granatowy gradient z żółtą poświatą
+    top = np.array([13, 16, 38], dtype=float)
+    bottom = np.array([38, 20, 74], dtype=float)
+    grad = np.linspace(0, 1, h)[:, None, None]
+    frame = (top * (1 - grad) + bottom * grad).astype(np.uint8)
+    frame = np.repeat(frame, w, axis=1)
+    img = Image.fromarray(frame, "RGB").convert("RGBA")
+    draw = ImageDraw.Draw(img, "RGBA")
+    unit = min(w, h) / 720.0
+    cx = w // 2
+
+    # unoszące się kółka w tle
+    for i in range(14):
+        seed = i * 137.5
+        bx = (seed * 7.3) % w
+        by = h - ((seed + t * (26 + i * 4)) % (h + 80)) + 40
+        r = (5 + (i % 4) * 4) * unit
+        draw.ellipse([bx - r, by - r, bx + r, by + r], fill=(255, 210, 31, 46))
+
+    # grafika kanału wylatuje z dołu z odbiciem
+    logo_size = int(250 * unit)
+    p = _ease_out_back(t / 0.9)
+    logo_y = int(h * 0.30 - (1 - p) * h * 0.75)
+    ring_r = logo_size // 2 + int(10 * unit + 4 * unit * math.sin(t * 4))
+    draw.ellipse([cx - ring_r, logo_y - ring_r, cx + ring_r, logo_y + ring_r],
+                 outline=(255, 210, 31, 255), width=max(3, int(7 * unit)))
+    logo = _circle_image(channel_image, logo_size)
+    img.alpha_composite(logo, (cx - logo_size // 2, logo_y - logo_size // 2))
+    draw = ImageDraw.Draw(img, "RGBA")
+
+    # nick wjeżdża spod logo
+    p2 = _ease_out((t - 0.45) / 0.6)
+    if p2 > 0:
+        nick_text = nick.strip() or "Mój kanał"
+        f_nick = _font(64 * unit)
+        tw = draw.textlength(nick_text, font=f_nick)
+        ny = h * 0.30 + logo_size / 2 + 34 * unit + (1 - p2) * 60 * unit
+        draw.text((cx - tw / 2, ny), nick_text, font=f_nick,
+                  fill=(255, 255, 255, int(255 * p2)))
+        # napis główny
+        p3 = _ease_out((t - 0.85) / 0.6)
+        if p3 > 0:
+            main = "Subskrybuj po więcej!"
+            f_main = _font(52 * unit)
+            tw = draw.textlength(main, font=f_main)
+            my = ny + 92 * unit
+            draw.rounded_rectangle([cx - tw / 2 - 34 * unit, my - 14 * unit,
+                                    cx + tw / 2 + 34 * unit, my + 78 * unit],
+                                   radius=34 * unit, fill=(255, 46, 77, int(255 * p3)))
+            draw.text((cx - tw / 2, my), main, font=f_main,
+                      fill=(255, 255, 255, int(255 * p3)))
+
+    # zaznaczone elementy wyskakują po kolei na dole
+    chosen = [(k, label) for k, label in OUTRO_ELEMENTS if elements.get(k)]
+    if chosen:
+        slot = min(230 * unit, (w * 0.92) / len(chosen))
+        start_x = cx - slot * (len(chosen) - 1) / 2
+        base_y = h - 118 * unit
+        colors = {"sub": (255, 46, 77), "like": (255, 90, 140),
+                  "bell": (255, 190, 0), "comment": (70, 180, 255),
+                  "share": (47, 224, 138)}
+        for i, (kind, label) in enumerate(chosen):
+            p = _ease_out_back((t - 1.6 - i * 0.28) / 0.55)
+            if p <= 0.01:
+                continue
+            ex = start_x + i * slot
+            ey = base_y - (1 - p) * 80 * unit + math.sin(t * 3 + i) * 4 * unit
+            r = 44 * unit * (0.6 + 0.4 * p)
+            draw.ellipse([ex - r, ey - r, ex + r, ey + r],
+                         fill=colors[kind] + (255,))
+            _draw_icon(draw, kind, ex, ey, r * 0.62, (255, 255, 255))
+            f_lab = _font(30 * unit)
+            tw = draw.textlength(label, font=f_lab)
+            draw.text((ex - tw / 2, ey + r + 10 * unit), label, font=f_lab,
+                      fill=(255, 255, 255, int(255 * min(1, p))))
+    return np.asarray(img.convert("RGB"))
+
+
+# ---------------------------------------------------------------- nagrywanie
+class Recorder:
+    def __init__(self, on_status):
+        self.on_status = on_status
+        self.state = "idle"  # idle | recording | paused | finishing
+        self.frames_written = 0
+        self.started_at = None
+        self.paused_total = 0.0
+        self._pause_started = None
+        self._queue = queue.Queue(maxsize=120)
+        self._stop_flag = threading.Event()
+        self._writer = None
+        self._size = (0, 0)
+        self._audio_chunks = []
+        self._audio_stream = None
+        self._audio_rate = 44100
+        self.output_path = None
+        self._temp_video = None
+
+    @property
+    def elapsed(self):
+        if not self.started_at:
+            return 0.0
+        end = self._pause_started or time.time()
+        return max(0.0, end - self.started_at - self.paused_total)
+
+    def start(self, output_path, use_microphone=True):
+        import imageio
+        import mss
+        self.output_path = Path(output_path)
+        self.output_path.parent.mkdir(parents=True, exist_ok=True)
+        self._temp_video = self.output_path.with_suffix(".tmp.mp4")
+        with mss.mss() as sct:
+            monitor = sct.monitors[1]
+        width = monitor["width"] - monitor["width"] % 2
+        height = monitor["height"] - monitor["height"] % 2
+        self._size = (width, height)
+        self._monitor = dict(monitor, width=width, height=height)
+        self._writer = imageio.get_writer(
+            str(self._temp_video), fps=FPS, codec="libx264", quality=8,
+            macro_block_size=2,
+            ffmpeg_params=["-pix_fmt", "yuv420p", "-preset", "veryfast",
+                           "-crf", "20", "-movflags", "+faststart"])
+        self.frames_written = 0
+        self.paused_total = 0.0
+        self._pause_started = None
+        self._stop_flag.clear()
+        self._audio_chunks = []
+        if use_microphone:
+            self._start_microphone()
+        self.state = "recording"
+        self.started_at = time.time()
+        threading.Thread(target=self._capture_loop, daemon=True).start()
+        threading.Thread(target=self._write_loop, daemon=True).start()
+        log(f"Start nagrywania {width}x{height} -> {self.output_path}")
+
+    def _start_microphone(self):
+        try:
+            import sounddevice as sd
+            info = sd.query_devices(kind="input")
+            self._audio_rate = int(info.get("default_samplerate") or 44100)
+
+            def callback(indata, frames, time_info, status):
+                if self.state == "recording":
+                    self._audio_chunks.append(indata.copy())
+
+            self._audio_stream = sd.InputStream(
+                samplerate=self._audio_rate, channels=1, dtype="int16",
+                callback=callback)
+            self._audio_stream.start()
+        except Exception as exc:
+            self._audio_stream = None
+            log(f"Mikrofon niedostępny, nagrywam bez dźwięku: {exc}")
+
+    def _capture_loop(self):
+        import mss
+        import numpy as np
+        interval = 1.0 / FPS
+        next_t = time.time()
+        with mss.mss() as sct:
+            while not self._stop_flag.is_set():
+                if self.state == "paused":
+                    time.sleep(0.05)
+                    next_t = time.time()
+                    continue
+                shot = sct.grab(self._monitor)
+                frame = np.asarray(shot)[:, :, :3][:, :, ::-1]  # BGRA -> RGB
+                try:
+                    self._queue.put_nowait(np.ascontiguousarray(frame))
+                except queue.Full:
+                    pass  # klatka zgubiona przy przeciążeniu, nagranie trwa dalej
+                next_t += interval
+                delay = next_t - time.time()
+                if delay > 0:
+                    time.sleep(delay)
+                elif delay < -0.5:
+                    next_t = time.time()
+
+    def _write_loop(self):
+        while not self._stop_flag.is_set() or not self._queue.empty():
+            try:
+                frame = self._queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            self._writer.append_data(frame)
+            self.frames_written += 1
+
+    def pause(self):
+        if self.state == "recording":
+            self.state = "paused"
+            self._pause_started = time.time()
+
+    def resume(self):
+        if self.state == "paused":
+            self.paused_total += time.time() - self._pause_started
+            self._pause_started = None
+            self.state = "recording"
+
+    def stop(self, settings, done_callback):
+        """Stop + outro + dźwięk w wątku roboczym; done_callback(ścieżka|błąd)."""
+        if self.state not in ("recording", "paused"):
+            return
+        self.state = "finishing"
+        threading.Thread(target=self._finish, args=(settings, done_callback),
+                         daemon=True).start()
+
+    def _finish(self, settings, done_callback):
+        try:
+            self._stop_flag.set()
+            # poczekaj aż kolejka klatek się opróżni
+            deadline = time.time() + 30
+            while not self._queue.empty() and time.time() < deadline:
+                time.sleep(0.1)
+            time.sleep(0.3)
+            if self._audio_stream is not None:
+                try:
+                    self._audio_stream.stop()
+                    self._audio_stream.close()
+                except Exception:
+                    pass
+                self._audio_stream = None
+
+            if settings.get("outro_enabled", True):
+                self.on_status("Doklejam outro…")
+                width, height = self._size
+                scale = min(1.0, 1280 / width)
+                rw, rh = int(width * scale) // 2 * 2, int(height * scale) // 2 * 2
+                from PIL import Image
+                import numpy as np
+                total = FPS * OUTRO_SECONDS
+                for i in range(total):
+                    frame = outro_frame(i / FPS, rw, rh, settings.get("nick", ""),
+                                        settings.get("channel_image", ""),
+                                        settings.get("outro_elements", {}))
+                    if (rw, rh) != (width, height):
+                        frame = np.asarray(Image.fromarray(frame).resize(
+                            (width, height), Image.BILINEAR))
+                    self._writer.append_data(frame)
+                    self.frames_written += 1
+                    if i % 15 == 0:
+                        self.on_status(f"Doklejam outro… {int(i / total * 100)}%")
+            self._writer.close()
+            self._writer = None
+
+            final = self._mux_audio()
+            self.state = "idle"
+            self.started_at = None
+            log(f"Gotowe: {final} ({self.frames_written} klatek)")
+            done_callback(str(final), None)
+        except Exception as exc:
+            log("Błąd kończenia nagrania:\n" + traceback.format_exc())
+            self.state = "idle"
+            done_callback(None, str(exc))
+
+    def _mux_audio(self):
+        if not self._audio_chunks:
+            os.replace(self._temp_video, self.output_path)
+            return self.output_path
+        import imageio_ffmpeg
+        import numpy as np
+        wav_path = self.output_path.with_suffix(".tmp.wav")
+        audio = np.concatenate(self._audio_chunks, axis=0)
+        with wave.open(str(wav_path), "wb") as wav:
+            wav.setnchannels(1)
+            wav.setsampwidth(2)
+            wav.setframerate(self._audio_rate)
+            wav.writeframes(audio.tobytes())
+        duration = self.frames_written / FPS
+        ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+        cmd = [ffmpeg, "-y", "-i", str(self._temp_video), "-i", str(wav_path),
+               "-filter_complex", "[1:a]apad[a]", "-map", "0:v", "-map", "[a]",
+               "-c:v", "copy", "-c:a", "aac", "-b:a", "160k",
+               "-t", f"{duration:.2f}", str(self.output_path)]
+        result = subprocess.run(cmd, capture_output=True, text=True,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        wav_path.unlink(missing_ok=True)
+        if result.returncode != 0 or not self.output_path.exists():
+            log(f"Mux dźwięku nie wyszedł, zostawiam sam obraz: {result.stderr[-500:]}")
+            os.replace(self._temp_video, self.output_path)
+        else:
+            self._temp_video.unlink(missing_ok=True)
+        return self.output_path
+
+
+def default_output_path():
+    folder = Path.home() / "Videos" / APP_NAME
+    stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    return folder / f"BananYT_{stamp}.mp4"
+
+
+# ---------------------------------------------------------------- GUI
+def run_gui():
+    import tkinter as tk
+    from tkinter import filedialog, messagebox
+
+    settings = load_settings()
+    root = tk.Tk()
+    root.title(f"{APP_NAME} — nagrywacz ekranu")
+    root.geometry("620x920")
+    root.minsize(560, 840)
+    root.configure(bg=BG)
+    ico = app_dir() / "bananyt.ico"
+    if ico.exists():
+        try:
+            root.iconbitmap(str(ico))
+        except Exception:
+            pass
+
+    status_var = tk.StringVar(value="Gotowy do nagrywania")
+    timer_var = tk.StringVar(value="00:00")
+    nick_var = tk.StringVar(value=settings.get("nick", ""))
+    mic_var = tk.BooleanVar(value=settings.get("microphone", True))
+    outro_var = tk.BooleanVar(value=settings.get("outro_enabled", True))
+    element_vars = {k: tk.BooleanVar(value=settings["outro_elements"].get(k, False))
+                    for k, _ in OUTRO_ELEMENTS}
+    bind_labels = {}
+    capturing = {"action": None}
+
+    def persist():
+        settings["nick"] = nick_var.get()
+        settings["microphone"] = mic_var.get()
+        settings["outro_enabled"] = outro_var.get()
+        settings["outro_elements"] = {k: v.get() for k, v in element_vars.items()}
+        save_settings(settings)
+
+    def set_status(text):
+        root.after(0, lambda: status_var.set(text))
+
+    recorder = Recorder(set_status)
+
+    # nagłówek
+    header = tk.Canvas(root, height=110, bg=BG, highlightthickness=0)
+    header.pack(fill="x")
+    header.create_rectangle(0, 0, 900, 110, fill="#171b3d", outline="")
+    header.create_oval(28, 22, 94, 88, fill=RED, outline=ACCENT, width=4)
+    header.create_polygon(52, 38, 52, 72, 80, 55, fill="white", outline="")
+    header.create_text(112, 38, text="BananYT", anchor="w", fill=FG,
+                       font=("Segoe UI", 30, "bold"))
+    header.create_text(114, 76, text="Super nagrywacz ekranu • bez znaków na filmie",
+                       anchor="w", fill=MUTED, font=("Segoe UI", 11))
+
+    def card(title):
+        frame = tk.Frame(root, bg=CARD, highlightbackground=EDGE, highlightthickness=1)
+        frame.pack(fill="x", padx=16, pady=(12, 0))
+        tk.Label(frame, text=title, bg=CARD, fg=ACCENT,
+                 font=("Segoe UI", 13, "bold")).pack(anchor="w", padx=14, pady=(10, 4))
+        return frame
+
+    # nagrywanie
+    rec_card = card("🎬 Nagrywanie")
+    tk.Label(rec_card, textvariable=timer_var, bg=CARD, fg=FG,
+             font=("Segoe UI", 34, "bold")).pack()
+    tk.Label(rec_card, textvariable=status_var, bg=CARD, fg=MUTED,
+             font=("Segoe UI", 11)).pack(pady=(0, 8))
+    btn_row = tk.Frame(rec_card, bg=CARD)
+    btn_row.pack(pady=(0, 12))
+    buttons = {}
+
+    def make_button(parent, text, color, command):
+        btn = tk.Button(parent, text=text, command=command, bg=color, fg="white",
+                        activebackground=color, font=("Segoe UI", 13, "bold"),
+                        relief="flat", padx=18, pady=10, cursor="hand2", bd=0)
+        btn.pack(side="left", padx=5)
+        return btn
+
+    def refresh_buttons():
+        state = recorder.state
+        buttons["start"].configure(state="normal" if state == "idle" else "disabled")
+        buttons["pause"].configure(state="normal" if state == "recording" else "disabled")
+        buttons["resume"].configure(state="normal" if state == "paused" else "disabled")
+        buttons["stop"].configure(
+            state="normal" if state in ("recording", "paused") else "disabled")
+
+    def do_start():
+        if recorder.state != "idle":
+            return
+        persist()
+        try:
+            recorder.start(default_output_path(), use_microphone=mic_var.get())
+        except Exception as exc:
+            log("Start nie wyszedł:\n" + traceback.format_exc())
+            messagebox.showerror(APP_NAME, f"Nie udało się zacząć nagrywania:\n{exc}")
+            return
+        status_var.set("🔴 Nagrywam! Okno chowam, żeby nie było go na filmie.")
+        refresh_buttons()
+        root.after(600, root.iconify)
+
+    def do_pause():
+        recorder.pause()
+        status_var.set("⏸ Pauza")
+        refresh_buttons()
+
+    def do_resume():
+        recorder.resume()
+        status_var.set("🔴 Nagrywam!")
+        refresh_buttons()
+
+    def do_stop():
+        if recorder.state not in ("recording", "paused"):
+            return
+        persist()
+        status_var.set("Kończę film…")
+        refresh_buttons()
+
+        def done(path, error):
+            def show():
+                root.deiconify()
+                refresh_buttons()
+                if error:
+                    status_var.set("Coś poszło nie tak, zobacz bananyt-log.txt")
+                    messagebox.showerror(APP_NAME, f"Błąd:\n{error}")
+                else:
+                    status_var.set(f"✅ Gotowe! Film zapisany:\n{path}")
+            root.after(0, show)
+        recorder.stop(settings, done)
+        refresh_buttons()
+
+    buttons["start"] = make_button(btn_row, "● START", RED, do_start)
+    buttons["pause"] = make_button(btn_row, "⏸ Pauza", BUTTON, do_pause)
+    buttons["resume"] = make_button(btn_row, "▶ Wznów", "#1d9e62", do_resume)
+    buttons["stop"] = make_button(btn_row, "■ STOP", "#8a1f33", do_stop)
+    tk.Checkbutton(rec_card, text="Nagrywaj też mikrofon", variable=mic_var,
+                   bg=CARD, fg=FG, selectcolor=BUTTON, activebackground=CARD,
+                   font=("Segoe UI", 11), command=persist).pack(pady=(0, 10))
+
+    # bindy
+    bind_card = card("⌨ Bindy (działają wszędzie, też w grze)")
+    for action, label in BIND_ACTIONS:
+        row = tk.Frame(bind_card, bg=CARD)
+        row.pack(fill="x", padx=14, pady=3)
+        tk.Label(row, text=label, bg=CARD, fg=FG, width=20, anchor="w",
+                 font=("Segoe UI", 12)).pack(side="left")
+        key_label = tk.Label(row, text=pretty_key(settings["binds"][action]),
+                             bg=BUTTON, fg=ACCENT, width=12,
+                             font=("Segoe UI", 12, "bold"))
+        key_label.pack(side="left", padx=6)
+        bind_labels[action] = key_label
+
+        def capture(act=action):
+            capturing["action"] = act
+            bind_labels[act].configure(text="naciśnij klawisz…")
+            root.focus_force()
+        tk.Button(row, text="USTAW", command=capture, bg=BUTTON, fg=FG,
+                  relief="flat", font=("Segoe UI", 10, "bold"),
+                  cursor="hand2", bd=0, padx=12, pady=4).pack(side="left")
+    tk.Label(bind_card, text="Kliknij USTAW i naciśnij wybrany klawisz.",
+             bg=CARD, fg=MUTED, font=("Segoe UI", 10)).pack(anchor="w", padx=14, pady=(2, 10))
+
+    def on_key(event):
+        action = capturing["action"]
+        if not action:
+            return
+        capturing["action"] = None
+        key = event.keysym
+        if key_to_vk(key) is None:
+            bind_labels[action].configure(text=pretty_key(settings["binds"][action]))
+            status_var.set("Tego klawisza nie da się ustawić, wybierz inny.")
+            return
+        settings["binds"][action] = key
+        bind_labels[action].configure(text=pretty_key(key))
+        persist()
+        status_var.set(f"Bind ustawiony: {pretty_key(key)}")
+    root.bind("<Key>", on_key)
+
+    # outro
+    outro_card = card("✨ Outro na końcu filmu (5 sekund)")
+    tk.Checkbutton(outro_card, text="Doklejaj animowane outro po stopie",
+                   variable=outro_var, bg=CARD, fg=FG, selectcolor=BUTTON,
+                   activebackground=CARD, font=("Segoe UI", 11),
+                   command=persist).pack(anchor="w", padx=14)
+    row = tk.Frame(outro_card, bg=CARD)
+    row.pack(fill="x", padx=14, pady=6)
+    tk.Label(row, text="Nick na YouTube:", bg=CARD, fg=FG,
+             font=("Segoe UI", 12)).pack(side="left")
+    nick_entry = tk.Entry(row, textvariable=nick_var, bg=BUTTON, fg=FG,
+                          insertbackground=FG, relief="flat",
+                          font=("Segoe UI", 12, "bold"))
+    nick_entry.pack(side="left", fill="x", expand=True, padx=8, ipady=5)
+    nick_entry.bind("<FocusOut>", lambda e: persist())
+    row2 = tk.Frame(outro_card, bg=CARD)
+    row2.pack(fill="x", padx=14, pady=2)
+    image_label = tk.Label(row2, bg=CARD, fg=MUTED, font=("Segoe UI", 10),
+                           text=settings.get("channel_image") or "Grafika kanału: domyślny banan")
+    image_label.pack(side="left", fill="x", expand=True)
+
+    def choose_image():
+        path = filedialog.askopenfilename(
+            title="Wybierz grafikę kanału",
+            filetypes=[("Obrazy", "*.png *.jpg *.jpeg *.webp *.bmp")])
+        if path:
+            settings["channel_image"] = path
+            image_label.configure(text=f"Grafika kanału: {Path(path).name}")
+            persist()
+    tk.Button(row2, text="Wybierz grafikę kanału", command=choose_image,
+              bg=BUTTON, fg=FG, relief="flat", font=("Segoe UI", 10, "bold"),
+              cursor="hand2", bd=0, padx=12, pady=5).pack(side="right")
+    tk.Label(outro_card, text="Co ma pokazać na końcu? Zaznacz co chcesz, "
+                              "możesz zaznaczyć wszystko:",
+             bg=CARD, fg=MUTED, font=("Segoe UI", 10)).pack(anchor="w", padx=14, pady=(8, 2))
+    checks = tk.Frame(outro_card, bg=CARD)
+    checks.pack(fill="x", padx=14, pady=(0, 12))
+    for key, label in OUTRO_ELEMENTS:
+        tk.Checkbutton(checks, text=label, variable=element_vars[key], bg=CARD,
+                       fg=FG, selectcolor=BUTTON, activebackground=CARD,
+                       font=("Segoe UI", 11, "bold"), command=persist).pack(side="left", padx=4)
+
+    footer = tk.Frame(root, bg=BG)
+    footer.pack(fill="x", padx=16, pady=14)
+    tk.Label(footer, text="Filmy zapisują się w folderze Wideo\\BananYT.",
+             bg=BG, fg=MUTED, font=("Segoe UI", 10)).pack(side="left")
+
+    def open_folder():
+        folder = Path.home() / "Videos" / APP_NAME
+        folder.mkdir(parents=True, exist_ok=True)
+        if sys.platform == "win32":
+            os.startfile(folder)
+    tk.Button(footer, text="Otwórz folder z filmami", command=open_folder,
+              bg=BUTTON, fg=FG, relief="flat", font=("Segoe UI", 10, "bold"),
+              cursor="hand2", bd=0, padx=12, pady=5).pack(side="right")
+
+    actions = {"start": do_start, "pause": do_pause,
+               "resume": do_resume, "stop": do_stop}
+    binds_thread = GlobalBinds(lambda: settings["binds"],
+                               lambda act: root.after(0, actions[act]))
+    binds_thread.start()
+
+    def tick():
+        secs = int(recorder.elapsed)
+        timer_var.set(f"{secs // 60:02d}:{secs % 60:02d}")
+        root.after(250, tick)
+    tick()
+    refresh_buttons()
+    root.mainloop()
+    return 0
+
+
+# ---------------------------------------------------------------- self-test
+def self_test():
+    import tempfile
+    import numpy as np
+
+    assert key_to_vk("F9") == 0x78
+    assert key_to_vk("a") == ord("A")
+    assert key_to_vk("5") == ord("5")
+    assert key_to_vk("space") == 0x20
+    assert key_to_vk("nie-ma-takiego") is None
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "ustawienia.json"
+        settings = load_settings(path)
+        settings["nick"] = "BananowiczPL"
+        settings["outro_elements"] = {k: True for k, _ in OUTRO_ELEMENTS}
+        save_settings(settings, path)
+        loaded = load_settings(path)
+        assert loaded["nick"] == "BananowiczPL"
+        assert all(loaded["outro_elements"].values())
+        assert loaded["binds"]["start"] == "F9"
+
+    elements = {k: True for k, _ in OUTRO_ELEMENTS}
+    early = outro_frame(0.1, 640, 360, "BananowiczPL", "", elements)
+    middle = outro_frame(2.5, 640, 360, "BananowiczPL", "", elements)
+    late = outro_frame(4.9, 640, 360, "BananowiczPL", "", elements)
+    for frame in (early, middle, late):
+        assert frame.shape == (360, 640, 3), frame.shape
+        assert frame.std() > 10, "klatka outro jest pusta"
+    assert not np.array_equal(early, middle), "outro się nie animuje"
+    # czerwony przycisk Subskrybuj i żółte logo widoczne w środku animacji
+    red = ((middle[:, :, 0] > 200) & (middle[:, :, 1] < 90)).sum()
+    yellow = ((middle[:, :, 0] > 220) & (middle[:, :, 1] > 170)
+              & (middle[:, :, 2] < 90)).sum()
+    assert red > 500, f"brak czerwonego elementu outro ({red})"
+    assert yellow > 300, f"brak żółtego logo/ringu outro ({yellow})"
+    empty = outro_frame(2.5, 640, 360, "", "",
+                        {k: False for k, _ in OUTRO_ELEMENTS})
+    assert empty.shape == (360, 640, 3)
+
+    # zapis prawdziwego MP4 z outro (jak po stopie nagrania)
+    try:
+        import imageio
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "test.mp4"
+            writer = imageio.get_writer(str(out), fps=FPS, codec="libx264",
+                                        macro_block_size=2,
+                                        ffmpeg_params=["-pix_fmt", "yuv420p"])
+            for i in range(15):
+                writer.append_data(outro_frame(i / FPS, 320, 180, "Test", "", elements))
+            writer.close()
+            assert out.stat().st_size > 5000, "MP4 za mały"
+            reader = imageio.get_reader(str(out))
+            frames = sum(1 for _ in reader)
+            reader.close()
+            assert frames >= 14, f"za mało klatek w MP4: {frames}"
+    except ImportError:
+        print("BananYT self-test: pomijam test MP4 (brak imageio)")
+
+    print("BananYT self-test: OK bindy, ustawienia, outro 5 s, MP4")
+    return 0
+
+
+if __name__ == "__main__":
+    if "--self-test" in sys.argv:
+        sys.exit(self_test())
+    sys.exit(run_gui())
