@@ -580,8 +580,12 @@ def run_gui():
     settings = load_settings()
     root = tk.Tk()
     root.title(f"{APP_NAME} — nagrywacz ekranu")
-    root.geometry("620x920")
-    root.minsize(560, 840)
+    # Okno dopasowane do ekranu (laptopy często mają 768 px wysokości),
+    # a cała treść pod nagłówkiem przewija się kółkiem i paskiem.
+    win_h = min(920, max(520, root.winfo_screenheight() - 90))
+    win_w = min(640, max(540, root.winfo_screenwidth() - 40))
+    root.geometry(f"{win_w}x{win_h}")
+    root.minsize(520, 480)
     root.configure(bg=BG)
     ico = app_dir() / "bananyt.ico"
     if ico.exists():
@@ -623,8 +627,44 @@ def run_gui():
     header.create_text(114, 76, text="Super nagrywacz ekranu • bez znaków na filmie",
                        anchor="w", fill=MUTED, font=("Segoe UI", 11))
 
+    # przewijalny obszar z kartami (kółko myszy + pasek po prawej),
+    # żeby karta Outro nigdy nie była ucięta na dole okna
+    scroll_canvas = tk.Canvas(root, bg=BG, highlightthickness=0)
+    scrollbar = tk.Scrollbar(root, orient="vertical", command=scroll_canvas.yview,
+                             bg=BUTTON, troughcolor=BG, activebackground=EDGE,
+                             relief="flat", bd=0, width=14)
+    scroll_canvas.configure(yscrollcommand=scrollbar.set)
+    scrollbar.pack(side="right", fill="y")
+    scroll_canvas.pack(side="left", fill="both", expand=True)
+    content = tk.Frame(scroll_canvas, bg=BG)
+    content_window = scroll_canvas.create_window((0, 0), window=content, anchor="nw")
+
+    def _update_scrollregion(_event=None):
+        scroll_canvas.configure(scrollregion=scroll_canvas.bbox("all"))
+
+    def _fit_content_width(event):
+        scroll_canvas.itemconfigure(content_window, width=event.width)
+
+    content.bind("<Configure>", _update_scrollregion)
+    scroll_canvas.bind("<Configure>", _fit_content_width)
+
+    def _on_mousewheel(event):
+        if getattr(event, "delta", 0):  # Windows / macOS
+            step = -int(event.delta / 120) or (-1 if event.delta > 0 else 1)
+        elif getattr(event, "num", None) == 4:  # Linux: kółko w górę
+            step = -1
+        elif getattr(event, "num", None) == 5:  # Linux: kółko w dół
+            step = 1
+        else:
+            return
+        scroll_canvas.yview_scroll(step * 3, "units")
+
+    root.bind_all("<MouseWheel>", _on_mousewheel)
+    root.bind_all("<Button-4>", _on_mousewheel)
+    root.bind_all("<Button-5>", _on_mousewheel)
+
     def card(title):
-        frame = tk.Frame(root, bg=CARD, highlightbackground=EDGE, highlightthickness=1)
+        frame = tk.Frame(content, bg=CARD, highlightbackground=EDGE, highlightthickness=1)
         frame.pack(fill="x", padx=16, pady=(12, 0))
         tk.Label(frame, text=title, bg=CARD, fg=ACCENT,
                  font=("Segoe UI", 13, "bold")).pack(anchor="w", padx=14, pady=(10, 4))
@@ -796,9 +836,9 @@ def run_gui():
     for key, label in OUTRO_ELEMENTS:
         tk.Checkbutton(checks, text=label, variable=element_vars[key], bg=CARD,
                        fg=FG, selectcolor=BUTTON, activebackground=CARD,
-                       font=("Segoe UI", 11, "bold"), command=persist).pack(side="left", padx=4)
+                       font=("Segoe UI", 11, "bold"), command=persist).pack(side="left", padx=2)
 
-    footer = tk.Frame(root, bg=BG)
+    footer = tk.Frame(content, bg=BG)
     footer.pack(fill="x", padx=16, pady=14)
     tk.Label(footer, text="Filmy zapisują się w folderze Wideo\\BananYT.",
              bg=BG, fg=MUTED, font=("Segoe UI", 10)).pack(side="left")
