@@ -1,6 +1,6 @@
-# BananYT 🍌🎬
+# BananYT v2.0 beta 🍌🎬
 
-Super nagrywacz ekranu na Windows i Androida z animowanym outro na YouTube.
+Super nagrywacz ekranu na Windows z animowanym outro na YouTube, robiony pod Minecrafta.
 Mega ładne, proste GUI — mało szczegółów, wszystko pod ręką.
 Na nagraniu **nie ma żadnych znaków ani watermarka**.
 
@@ -13,7 +13,11 @@ Na nagraniu **nie ma żadnych znaków ani watermarka**.
    Dzwoneczek, Komentarz, Udostępnij. Możesz zaznaczyć wszystko —
    wszystko się pokaże.
 3. Naciśnij **START** albo swój bind. Okno samo się chowa, żeby nie
-   było go na filmie.
+   było go na filmie. W prawym górnym rogu pokazuje się mała
+   prześwitująca tabelka: migająca kropka, **Nagrywanie** i czas,
+   przy pauzie **Pauza**, na końcu **Zakończono**, a pod spodem małymi
+   literami Twoje aktualne bindy, np. `F10 pauza • F11 wznów • F12 stop`.
+   Tabelkę widzisz w grze, ale na nagraniu jej nie ma.
 4. Pauzuj i wznawiaj bindami, na końcu naciśnij **STOP**.
 5. Program sam doklei na końcu filmu **5-sekundową animację outro**:
    wylatuje grafika Twojego kanału, nick i napis
@@ -27,19 +31,9 @@ Zaznaczony „Nagrywaj też mikrofon” nagrywa głos z mikrofonu.
 Jeśli mikrofon jest niedostępny, film zapisze się bez dźwięku,
 a powód znajdziesz w `bananyt-log.txt` obok programu.
 
-## Telefon (Android) 📱
-
-Pobierz `BananYT.apk` z zakładki **Releases v1.0** i zainstaluj.
-W aplikacji kliknij **„Dodaj kafelek BananYT”**, żeby mieć przycisk
-nagrywania u góry ekranu, tam gdzie Wi-Fi i Bluetooth: jedno kliknięcie
-kafelka = start, drugie = stop. Outro ustawiasz tak samo jak na
-komputerze, a film zapisuje się w galerii w folderze **Filmy/BananYT**.
-Szczegóły: [android/README.md](android/README.md).
-
 ## Pobieranie
 
-💻 Komputer: pobierz `BananYT.exe` z zakładki **Releases v1.0** i uruchom.
+💻 Komputer: pobierz `BananYT.exe` z zakładki **Releases v2.0 beta** i uruchom.
 Nic nie trzeba instalować.
-📱 Telefon: pobierz `BananYT.apk` z tej samej zakładki i zainstaluj.
 
 © ToNieBanan

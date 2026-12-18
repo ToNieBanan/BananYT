@@ -23,7 +23,7 @@ from datetime import datetime
 from pathlib import Path
 
 APP_NAME = "BananYT"
-VERSION = "1.0"
+VERSION = "2.0 beta"
 FPS = 30
 OUTRO_SECONDS = 5
 
@@ -168,6 +168,90 @@ def bind_conflict(binds, action, key):
         if other != action and key_to_vk(other_key) == vk:
             return other
     return None
+
+
+# ---------------------------------------------------------------- overlay
+# Mała tabelka w prawym górnym rogu: Mateusz widzi ją w grze (prześwituje,
+# widać przez nią np. trawę), ale na nagraniu jej nie ma. Na Windows
+# 10 2004+ robi to SetWindowDisplayAffinity z WDA_EXCLUDEFROMCAPTURE:
+# okno jest wykluczone z przechwytywania ekranu (też DXGI), jakby nie istniało.
+WDA_EXCLUDEFROMCAPTURE = 0x11
+WS_EX_TRANSPARENT = 0x00000020
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_LAYERED = 0x00080000
+WS_EX_NOACTIVATE = 0x08000000
+GWL_EXSTYLE = -20
+
+
+def format_elapsed(seconds):
+    secs = max(0, int(seconds))
+    if secs >= 3600:
+        return f"{secs // 3600}:{secs % 3600 // 60:02d}:{secs % 60:02d}"
+    return f"{secs // 60:02d}:{secs % 60:02d}"
+
+
+def overlay_binds_line(state, binds):
+    """Małe literki pod statusem: aktualnie ustawione bindy."""
+    binds = binds or {}
+    def key(action, default):
+        return pretty_key(binds.get(action, default))
+    if state in ("recording", "paused"):
+        return (f"{key('pause', 'F10')} pauza • {key('resume', 'F11')} wznów"
+                f" • {key('stop', 'F12')} stop")
+    if state == "finished":
+        return f"{key('start', 'F9')} start"
+    return ""
+
+
+def overlay_text(state, elapsed, binds, blink_on=True):
+    """(główny napis, małe bindy) tabelki overlay dla danego stanu."""
+    if state == "recording":
+        dot = "●" if blink_on else "○"
+        main = f"{dot} Nagrywanie {format_elapsed(elapsed)}"
+    elif state == "paused":
+        main = f"⏸ Pauza {format_elapsed(elapsed)}"
+    elif state == "finishing":
+        main = "⏳ Kończę film…"
+    elif state == "finished":
+        main = "✅ Zakończono"
+    elif state == "error":
+        main = "❌ Błąd nagrywania"
+    else:
+        main = ""
+    return main, overlay_binds_line(state, binds)
+
+
+def exclude_window_from_capture(hwnd):
+    """Wyklucz okno z nagrywania (WDA_EXCLUDEFROMCAPTURE). True = działa."""
+    if sys.platform != "win32" or not hwnd:
+        return False
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        user32.SetWindowDisplayAffinity.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        user32.SetWindowDisplayAffinity.restype = ctypes.c_int
+        return bool(user32.SetWindowDisplayAffinity(
+            ctypes.c_void_p(hwnd), WDA_EXCLUDEFROMCAPTURE))
+    except Exception:
+        return False
+
+
+def make_overlay_click_through(hwnd):
+    """Overlay nie łapie kliknięć i nie zabiera fokusu grze."""
+    if sys.platform != "win32" or not hwnd:
+        return False
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        get_long = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
+        set_long = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
+        style = get_long(ctypes.c_void_p(hwnd), GWL_EXSTYLE)
+        style |= (WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW
+                  | WS_EX_LAYERED | WS_EX_NOACTIVATE)
+        set_long(ctypes.c_void_p(hwnd), GWL_EXSTYLE, style)
+        return True
+    except Exception:
+        return False
 
 
 class GlobalBinds(threading.Thread):
@@ -376,6 +460,69 @@ def outro_frame(t, width, height, nick, channel_image, elements):
 
 
 # ---------------------------------------------------------------- nagrywanie
+def no_window_creationflags():
+    """CREATE_NO_WINDOW na Windows: ffmpeg nie pokazuje czarnego okienka."""
+    if sys.platform == "win32":
+        return getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    return 0
+
+
+def build_ffmpeg_command(ffmpeg, output_path, width, height, fps=FPS):
+    """Komenda enkodera: surowe klatki RGB na stdin, lekki H.264 na wyjściu.
+
+    Własny subprocess zamiast imageio.get_writer, bo imageio odpala ffmpeg
+    bez CREATE_NO_WINDOW i w okienkowym exe wyskakiwało czarne okienko
+    konsoli w rogu ekranu. ultrafast/zerolatency/crf 23, żeby enkoder
+    zostawiał jak najwięcej mocy Minecraftowi.
+    """
+    return [str(ffmpeg), "-y",
+            "-f", "rawvideo", "-pix_fmt", "rgb24",
+            "-s", f"{width}x{height}", "-r", str(fps), "-i", "-",
+            "-an", "-c:v", "libx264", "-preset", "ultrafast",
+            "-tune", "zerolatency", "-crf", "23",
+            "-pix_fmt", "yuv420p", "-r", str(fps),
+            "-movflags", "+faststart", str(output_path)]
+
+
+class FFmpegWriter:
+    """Zapis klatek do MP4 przez ffmpeg, bez czarnego okienka konsoli."""
+
+    def __init__(self, output_path, width, height, fps=FPS):
+        import imageio_ffmpeg
+        self._size = (width, height)
+        cmd = build_ffmpeg_command(imageio_ffmpeg.get_ffmpeg_exe(),
+                                   output_path, width, height, fps)
+        self._proc = subprocess.Popen(
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=no_window_creationflags())
+
+    def append_data(self, frame):
+        import numpy as np
+        arr = np.ascontiguousarray(frame, dtype=np.uint8)
+        if arr.shape[1] != self._size[0] or arr.shape[0] != self._size[1]:
+            from PIL import Image
+            arr = np.asarray(Image.fromarray(arr).resize(self._size))
+        try:
+            self._proc.stdin.write(arr.tobytes())
+        except (BrokenPipeError, OSError) as exc:
+            raise RuntimeError("enkoder ffmpeg się zamknął") from exc
+
+    def close(self):
+        if self._proc is None:
+            return
+        try:
+            if self._proc.stdin:
+                self._proc.stdin.close()
+            self._proc.wait(timeout=60)
+        except Exception:
+            try:
+                self._proc.kill()
+            except Exception:
+                pass
+        self._proc = None
+
+
 class Recorder:
     def __init__(self, on_status):
         self.on_status = on_status
@@ -463,7 +610,6 @@ class Recorder:
                 pass
 
     def start(self, output_path, use_microphone=True):
-        import imageio
         self.output_path = Path(output_path)
         self.output_path.parent.mkdir(parents=True, exist_ok=True)
         self._temp_video = self.output_path.with_suffix(".tmp.mp4")
@@ -471,14 +617,9 @@ class Recorder:
             self._queue.get_nowait()
         width, height = self._open_capture()
         self._size = (width, height)
-        # ultrafast + crf 23: na słabszym laptopie enkoder nie zjada CPU
-        # potrzebnego grze i klatki nie wypadają przy nagrywaniu Minecrafta.
-        self._writer = imageio.get_writer(
-            str(self._temp_video), fps=FPS, codec="libx264", quality=7,
-            macro_block_size=2,
-            ffmpeg_params=["-pix_fmt", "yuv420p", "-preset", "ultrafast",
-                           "-tune", "zerolatency", "-crf", "23",
-                           "-movflags", "+faststart"])
+        # Własny enkoder ffmpeg bez czarnego okienka konsoli, lekki
+        # ultrafast, żeby Minecraft miał jak najwięcej mocy.
+        self._writer = FFmpegWriter(self._temp_video, width, height, FPS)
         self.frames_written = 0
         self.frames_dropped = 0
         self.paused_total = 0.0
@@ -659,7 +800,7 @@ class Recorder:
                "-c:v", "copy", "-c:a", "aac", "-b:a", "160k",
                "-t", f"{duration:.2f}", str(self.output_path)]
         result = subprocess.run(cmd, capture_output=True, text=True,
-                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                                creationflags=no_window_creationflags())
         wav_path.unlink(missing_ok=True)
         if result.returncode != 0 or not self.output_path.exists():
             log(f"Mux dźwięku nie wyszedł, zostawiam sam obraz: {result.stderr[-500:]}")
@@ -682,7 +823,7 @@ def run_gui():
 
     settings = load_settings()
     root = tk.Tk()
-    root.title(f"{APP_NAME} — nagrywacz ekranu")
+    root.title(f"{APP_NAME} v{VERSION} — nagrywacz ekranu")
     # Okno dopasowane do ekranu (laptopy często mają 768 px wysokości),
     # a cała treść pod nagłówkiem przewija się kółkiem i paskiem.
     win_h = min(920, max(520, root.winfo_screenheight() - 90))
@@ -735,6 +876,80 @@ def run_gui():
 
     recorder = Recorder(set_status)
 
+    # Mała prześwitująca tabelka w prawym górnym rogu. Widoczna w grze,
+    # niewidoczna na nagraniu (WDA_EXCLUDEFROMCAPTURE), kliki przechodzą
+    # przez nią do Minecrafta. Na starcie ukryta: żadne czarne okienko
+    # nie pojawia się samo, pokazuje się dopiero przy nagrywaniu.
+    overlay = tk.Toplevel(root)
+    overlay.withdraw()
+    overlay.overrideredirect(True)
+    overlay.attributes("-topmost", True)
+    try:
+        overlay.attributes("-alpha", 0.72)  # prześwituje: widać trawę pod nią
+    except Exception:
+        pass
+    overlay.configure(bg="#000000")
+    overlay_frame = tk.Frame(overlay, bg="#000000",
+                             highlightbackground=EDGE, highlightthickness=1)
+    overlay_frame.pack(fill="both", expand=True)
+    overlay_main = tk.Label(overlay_frame, text="", bg="#000000", fg=FG,
+                            font=("Segoe UI", 13, "bold"), anchor="w")
+    overlay_main.pack(fill="x", padx=10, pady=(5, 0))
+    overlay_binds = tk.Label(overlay_frame, text="", bg="#000000", fg=MUTED,
+                             font=("Segoe UI", 8), anchor="w")
+    overlay_binds.pack(fill="x", padx=10, pady=(0, 5))
+    overlay_state = {"state": "idle", "hide_after": None, "excluded": False}
+
+    def _overlay_hwnd():
+        try:
+            overlay.update_idletasks()
+            hwnd = overlay.winfo_id()
+            if sys.platform == "win32":
+                import ctypes
+                parent = ctypes.windll.user32.GetParent(hwnd)
+                if parent:
+                    hwnd = parent
+            return hwnd
+        except Exception:
+            return None
+
+    def show_overlay(state):
+        overlay_state["state"] = state
+        if state != "finished":
+            overlay_state["hide_after"] = None
+        width, height = 270, 56
+        x = max(0, root.winfo_screenwidth() - width - 16)
+        overlay.geometry(f"{width}x{height}+{x}+16")
+        overlay.deiconify()
+        overlay.lift()
+        overlay.attributes("-topmost", True)
+        hwnd = _overlay_hwnd()
+        make_overlay_click_through(hwnd)
+        overlay_state["excluded"] = exclude_window_from_capture(hwnd)
+        if sys.platform == "win32" and not overlay_state["excluded"]:
+            log("Overlay: WDA_EXCLUDEFROMCAPTURE niedostępne "
+                "(stary Windows?), tabelka może być widoczna na nagraniu")
+        update_overlay()
+
+    def hide_overlay():
+        overlay_state["state"] = "idle"
+        overlay_state["hide_after"] = None
+        overlay.withdraw()
+
+    def update_overlay():
+        state = overlay_state["state"]
+        if state == "idle":
+            return
+        if (overlay_state["hide_after"] is not None
+                and time.time() >= overlay_state["hide_after"]):
+            hide_overlay()
+            return
+        blink_on = int(time.time() * 2) % 2 == 0
+        main, binds_line = overlay_text(state, recorder.elapsed,
+                                        settings["binds"], blink_on)
+        overlay_main.configure(text=main)
+        overlay_binds.configure(text=binds_line)
+
     # nagłówek
     header = tk.Canvas(root, height=110, bg=BG, highlightthickness=0)
     header.pack(fill="x")
@@ -757,7 +972,7 @@ def run_gui():
         header.create_polygon(52, 38, 52, 72, 80, 55, fill="white", outline="")
     header.create_text(132, 38, text="BananYT", anchor="w", fill=FG,
                        font=("Segoe UI", 30, "bold"))
-    header.create_text(134, 76, text="Super nagrywacz ekranu • bez znaków na filmie",
+    header.create_text(134, 76, text=f"Super nagrywacz ekranu • v{VERSION} • bez znaków na filmie",
                        anchor="w", fill=MUTED, font=("Segoe UI", 11))
 
     # przewijalny obszar z kartami (kółko myszy + pasek po prawej),
@@ -840,13 +1055,17 @@ def run_gui():
             return
         status_var.set("🔴 Nagrywam! Okno chowam, żeby nie było go na filmie.")
         refresh_buttons()
-        root.after(600, root.iconify)
+        show_overlay("recording")
+        # Chowamy główne okno (withdraw, nie iconify, żeby tabelka
+        # w rogu została widoczna w grze).
+        root.after(600, root.withdraw)
 
     def do_pause():
         if recorder.state != "recording":
             return
         recorder.pause()
         status_var.set("⏸ Pauza")
+        show_overlay("paused")
         refresh_buttons()
 
     def do_resume():
@@ -854,6 +1073,7 @@ def run_gui():
             return
         recorder.resume()
         status_var.set("🔴 Nagrywam!")
+        show_overlay("recording")
         refresh_buttons()
 
     def do_stop():
@@ -861,6 +1081,7 @@ def run_gui():
             return
         persist()
         status_var.set("Kończę film…")
+        show_overlay("finishing")
         refresh_buttons()
 
         def done(path, error):
@@ -868,9 +1089,13 @@ def run_gui():
                 root.deiconify()
                 refresh_buttons()
                 if error:
+                    show_overlay("error")
+                    overlay_state["hide_after"] = time.time() + 4
                     status_var.set("Coś poszło nie tak, zobacz bananyt-log.txt")
                     messagebox.showerror(APP_NAME, f"Błąd:\n{error}")
                 else:
+                    show_overlay("finished")
+                    overlay_state["hide_after"] = time.time() + 3.5
                     status_var.set(f"✅ Gotowe! Film zapisany:\n{path}")
             root.after(0, show)
         recorder.stop(settings, done)
@@ -994,8 +1219,8 @@ def run_gui():
     binds_thread.start()
 
     def tick():
-        secs = int(recorder.elapsed)
-        timer_var.set(f"{secs // 60:02d}:{secs % 60:02d}")
+        timer_var.set(format_elapsed(recorder.elapsed))
+        update_overlay()
         root.after(250, tick)
     tick()
     refresh_buttons()
@@ -1074,11 +1299,36 @@ def self_test():
     Image.fromarray(frames[-1]).save(buffer, format="PNG")
     assert buffer.tell() > 1000, "klatka outro nie koduje się do PNG"
 
+    # v2.0 beta: overlay niewidoczny na nagraniu, małe aktualne bindy
+    assert VERSION == "2.0 beta"
+    assert WDA_EXCLUDEFROMCAPTURE == 0x11
+    if sys.platform != "win32":
+        assert exclude_window_from_capture(123) is False
+        assert no_window_creationflags() == 0
+    main, binds_line = overlay_text("recording", 65, default_binds, blink_on=True)
+    assert main == "● Nagrywanie 01:05", main
+    assert binds_line == "F10 pauza • F11 wznów • F12 stop", binds_line
+    main, _ = overlay_text("recording", 65, default_binds, blink_on=False)
+    assert main.startswith("○ Nagrywanie"), main
+    custom = {"start": "F8", "pause": "F7", "resume": "F6", "stop": "F5"}
+    main, binds_line = overlay_text("paused", 9, custom)
+    assert main == "⏸ Pauza 00:09", main
+    assert binds_line == "F7 pauza • F6 wznów • F5 stop", binds_line
+    main, binds_line = overlay_text("finished", 0, custom)
+    assert main == "✅ Zakończono" and binds_line == "F8 start"
+    assert overlay_text("finishing", 0, custom)[0] == "⏳ Kończę film…"
+    assert format_elapsed(3661) == "1:01:01"
+    # enkoder bez czarnego okienka: komenda rawvideo + lekki preset
+    cmd = build_ffmpeg_command("ffmpeg", "film.mp4", 1366, 768)
+    assert cmd[cmd.index("-f") + 1] == "rawvideo"
+    assert "1366x768" in cmd and "ultrafast" in cmd and "libx264" in cmd
+    assert cmd[-1] == "film.mp4"
+
     recorder = Recorder(lambda _t: None)
     assert recorder._capture_backend == "mss"
     recorder._enqueue("a")
     assert recorder._queue.get_nowait() == "a"
-    print("BananYT self-test: OK bindy, ustawienia, outro 5 s")
+    print("BananYT v2.0 beta self-test: OK bindy, overlay, ustawienia, outro 5 s")
     return 0
 
 
