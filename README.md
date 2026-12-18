@@ -1,6 +1,6 @@
 # BananYT 🍌🎬
 
-Super nagrywacz ekranu na Windows z animowanym outro na YouTube.
+Super nagrywacz ekranu na Windows i Androida z animowanym outro na YouTube.
 Mega ładne, proste GUI — mało szczegółów, wszystko pod ręką.
 Na nagraniu **nie ma żadnych znaków ani watermarka**.
 
@@ -27,9 +27,19 @@ Zaznaczony „Nagrywaj też mikrofon” nagrywa głos z mikrofonu.
 Jeśli mikrofon jest niedostępny, film zapisze się bez dźwięku,
 a powód znajdziesz w `bananyt-log.txt` obok programu.
 
+## Telefon (Android) 📱
+
+Pobierz `BananYT.apk` z zakładki **Releases v1.0** i zainstaluj.
+W aplikacji kliknij **„Dodaj kafelek BananYT”**, żeby mieć przycisk
+nagrywania u góry ekranu, tam gdzie Wi-Fi i Bluetooth: jedno kliknięcie
+kafelka = start, drugie = stop. Outro ustawiasz tak samo jak na
+komputerze, a film zapisuje się w galerii w folderze **Filmy/BananYT**.
+Szczegóły: [android/README.md](android/README.md).
+
 ## Pobieranie
 
-Pobierz `BananYT.exe` z zakładki **Releases v1.0** i uruchom.
+💻 Komputer: pobierz `BananYT.exe` z zakładki **Releases v1.0** i uruchom.
 Nic nie trzeba instalować.
+📱 Telefon: pobierz `BananYT.apk` z tej samej zakładki i zainstaluj.
 
 © ToNieBanan
