@@ -140,13 +140,25 @@ def pretty_key(name):
     return names.get(str(name).lower(), str(name).upper() if len(str(name)) == 1 else str(name))
 
 
+def bind_conflict(binds, action, key):
+    """Inna akcja używająca tego samego klawisza albo None."""
+    vk = key_to_vk(key)
+    if vk is None:
+        return None
+    for other, other_key in binds.items():
+        if other != action and key_to_vk(other_key) == vk:
+            return other
+    return None
+
+
 class GlobalBinds(threading.Thread):
     """Globalne bindy przez GetAsyncKeyState (Windows), działają wszędzie."""
 
-    def __init__(self, get_binds, on_action):
+    def __init__(self, get_binds, on_action, is_capturing=None):
         super().__init__(daemon=True)
         self.get_binds = get_binds
         self.on_action = on_action
+        self.is_capturing = is_capturing or (lambda: False)
         self.running = True
         self._down = {}
 
@@ -157,12 +169,15 @@ class GlobalBinds(threading.Thread):
         user32 = ctypes.windll.user32
         while self.running:
             binds = self.get_binds()
+            capturing = self.is_capturing()
             for action, key in binds.items():
                 vk = key_to_vk(key)
                 if vk is None:
                     continue
                 pressed = bool(user32.GetAsyncKeyState(vk) & 0x8000)
-                if pressed and not self._down.get(action):
+                # Podczas ustawiania nowego binda klawisz ma tylko się
+                # zapisać, a nie od razu startować/stopować nagrywanie.
+                if pressed and not self._down.get(action) and not capturing:
                     self.on_action(action)
                 self._down[action] = pressed
             time.sleep(0.03)
@@ -393,8 +408,12 @@ class Recorder:
             self._start_microphone()
         self.state = "recording"
         self.started_at = time.time()
-        threading.Thread(target=self._capture_loop, daemon=True).start()
-        threading.Thread(target=self._write_loop, daemon=True).start()
+        self._capture_thread = threading.Thread(
+            target=self._capture_loop, daemon=True)
+        self._write_thread = threading.Thread(
+            target=self._write_loop, daemon=True)
+        self._capture_thread.start()
+        self._write_thread.start()
         log(f"Start nagrywania {width}x{height} -> {self.output_path}")
 
     def _start_microphone(self):
@@ -470,11 +489,13 @@ class Recorder:
     def _finish(self, settings, done_callback):
         try:
             self._stop_flag.set()
-            # poczekaj aż kolejka klatek się opróżni
-            deadline = time.time() + 30
-            while not self._queue.empty() and time.time() < deadline:
-                time.sleep(0.1)
-            time.sleep(0.3)
+            # Poczekaj, aż wątki nagrywania naprawdę skończą pisać klatki.
+            # Dopiero potem doklejaj outro, żeby dwa wątki nie pisały do
+            # tego samego pliku MP4 naraz.
+            for thread in (getattr(self, "_capture_thread", None),
+                           getattr(self, "_write_thread", None)):
+                if thread is not None:
+                    thread.join(timeout=30)
             if self._audio_stream is not None:
                 try:
                     self._audio_stream.stop()
@@ -649,11 +670,15 @@ def run_gui():
         root.after(600, root.iconify)
 
     def do_pause():
+        if recorder.state != "recording":
+            return
         recorder.pause()
         status_var.set("⏸ Pauza")
         refresh_buttons()
 
     def do_resume():
+        if recorder.state != "paused":
+            return
         recorder.resume()
         status_var.set("🔴 Nagrywam!")
         refresh_buttons()
@@ -719,6 +744,12 @@ def run_gui():
             bind_labels[action].configure(text=pretty_key(settings["binds"][action]))
             status_var.set("Tego klawisza nie da się ustawić, wybierz inny.")
             return
+        conflict = bind_conflict(settings["binds"], action, key)
+        if conflict is not None:
+            bind_labels[action].configure(text=pretty_key(settings["binds"][action]))
+            status_var.set(
+                f"{pretty_key(key)} jest już zajęty przez inną akcję, wybierz inny.")
+            return
         settings["binds"][action] = key
         bind_labels[action].configure(text=pretty_key(key))
         persist()
@@ -783,8 +814,10 @@ def run_gui():
 
     actions = {"start": do_start, "pause": do_pause,
                "resume": do_resume, "stop": do_stop}
-    binds_thread = GlobalBinds(lambda: settings["binds"],
-                               lambda act: root.after(0, actions[act]))
+    binds_thread = GlobalBinds(
+        lambda: settings["binds"],
+        lambda act: root.after(0, actions[act]),
+        is_capturing=lambda: capturing["action"] is not None)
     binds_thread.start()
 
     def tick():
@@ -807,6 +840,12 @@ def self_test():
     assert key_to_vk("5") == ord("5")
     assert key_to_vk("space") == 0x20
     assert key_to_vk("nie-ma-takiego") is None
+    default_binds = dict(DEFAULT_SETTINGS["binds"])
+    assert [key_to_vk(default_binds[a]) for a, _ in BIND_ACTIONS] == [
+        0x78, 0x79, 0x7A, 0x7B]  # F9, F10, F11, F12
+    assert bind_conflict(default_binds, "pause", "F9") == "start"
+    assert bind_conflict(default_binds, "pause", "F10") is None
+    assert bind_conflict(default_binds, "stop", "F8") is None
 
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "ustawienia.json"
