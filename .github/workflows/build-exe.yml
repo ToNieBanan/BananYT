@@ -25,7 +25,7 @@ jobs:
       - name: Self-test
         run: python bananyt.py --self-test
       - name: Build exe
-        run: pyinstaller --onefile --windowed --name BananYT --icon bananyt.ico --add-data "bananyt.ico;." --collect-all imageio_ffmpeg --collect-all sounddevice bananyt.py
+        run: pyinstaller --onefile --windowed --name BananYT --icon bananyt.ico --add-data "bananyt.ico;." --add-data "bananyt.png;." --collect-all imageio_ffmpeg --collect-all sounddevice bananyt.py
       - name: Test exe launch
         shell: pwsh
         run: |
