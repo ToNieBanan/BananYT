@@ -539,37 +539,59 @@ def clean_voice(samples, sample_rate):
     dodatkowych zależności, działa po stopie, więc nie obciąża gry.
     """
     import numpy as np
-    x = np.asarray(samples, dtype=np.float64).reshape(-1) / 32768.0
+    x = np.asarray(samples, dtype=np.float32).reshape(-1) / 32768.0
     stats = {"gated_percent": 0.0, "threshold_db": None}
     if x.size < sample_rate // 4 or not np.any(np.abs(x) > 1e-5):
         return np.asarray(samples, dtype=np.int16).reshape(-1, 1), stats
 
-    # --- 1) denoise spektralny ---
-    win, hop = 1024, 256
-    window = np.hanning(win)
-    padded = np.pad(x, win // 2, mode="reflect")
-    frames = np.lib.stride_tricks.sliding_window_view(padded, win)[::hop]
-    spectrum = np.fft.rfft(frames * window, axis=1)
-    magnitude = np.abs(spectrum)
-    frame_rms = np.sqrt(np.mean(frames ** 2, axis=1) + 1e-12)
-    quiet = frame_rms <= np.percentile(frame_rms, 20)
-    noise_mag = np.median(magnitude[quiet], axis=0) if quiet.any() \
-        else np.median(magnitude, axis=0)
-    gain = np.maximum(1.0 - 1.6 * noise_mag / (magnitude + 1e-9), 0.07)
-    # wygładzenie wzmocnienia w czasie i częstotliwości (mniej artefaktów)
-    gain = (np.roll(gain, 1, axis=0) + 2 * gain + np.roll(gain, -1, axis=0)) / 4
-    gain = (np.roll(gain, 1, axis=1) + 2 * gain + np.roll(gain, -1, axis=1)) / 4
-    freqs = np.fft.rfftfreq(win, 1.0 / sample_rate)
-    gain[:, freqs < 70] *= 0.1      # dudnienie, stukanie biurka
-    gain[:, freqs > 9000] *= 0.3    # syki poza pasmem głosu
-    cleaned_frames = np.fft.irfft(spectrum * gain, n=win, axis=1) * window
-    y = np.zeros(len(padded))
-    norm = np.zeros(len(padded))
-    for i, frame in enumerate(cleaned_frames):
-        start = i * hop
-        y[start:start + win] += frame
-        norm[start:start + win] += window ** 2
-    y = (y / np.maximum(norm, 1e-9))[win // 2:win // 2 + len(x)]
+    # --- 1) denoise spektralny, kawałkami ---
+    # Całe widmo długiego nagrania naraz zjadałoby gigabajty RAM i na
+    # słabszym komputerze czyszczenie mogłoby odpuścić. Liczymy więc
+    # po 30 s z sekundą kontekstu z każdej strony; bramka niżej nadal
+    # patrzy na całe nagranie, więc próg jest jeden dla całego filmu.
+    def denoise_segment(segment):
+        win, hop = 1024, 256
+        window = np.hanning(win)
+        padded = np.pad(segment, win // 2, mode="reflect")
+        frames = np.lib.stride_tricks.sliding_window_view(padded, win)[::hop]
+        spectrum = np.fft.rfft(frames * window, axis=1)
+        magnitude = np.abs(spectrum)
+        frame_rms = np.sqrt(np.mean(frames ** 2, axis=1) + 1e-12)
+        quiet = frame_rms <= np.percentile(frame_rms, 20)
+        noise_mag = np.median(magnitude[quiet], axis=0) if quiet.any() \
+            else np.median(magnitude, axis=0)
+        gain = np.maximum(1.0 - 1.6 * noise_mag / (magnitude + 1e-9), 0.07)
+        # wygładzenie wzmocnienia w czasie i częstotliwości (mniej artefaktów)
+        gain = (np.roll(gain, 1, axis=0) + 2 * gain
+                + np.roll(gain, -1, axis=0)) / 4
+        gain = (np.roll(gain, 1, axis=1) + 2 * gain
+                + np.roll(gain, -1, axis=1)) / 4
+        freqs = np.fft.rfftfreq(win, 1.0 / sample_rate)
+        gain[:, freqs < 70] *= 0.1      # dudnienie, stukanie biurka
+        gain[:, freqs > 9000] *= 0.3    # syki poza pasmem głosu
+        cleaned_frames = np.fft.irfft(spectrum * gain, n=win, axis=1) * window
+        out = np.zeros(len(padded))
+        norm = np.zeros(len(padded))
+        for i, frame in enumerate(cleaned_frames):
+            start = i * hop
+            out[start:start + win] += frame
+            norm[start:start + win] += window ** 2
+        result = (out / np.maximum(norm, 1e-9))[win // 2:win // 2 + len(segment)]
+        return result.astype(np.float32)
+
+    chunk = int(sample_rate * 30)
+    context = int(sample_rate)
+    if len(x) <= chunk + 2 * context:
+        y = denoise_segment(x)
+    else:
+        y = np.empty(len(x), dtype=np.float32)
+        for start in range(0, len(x), chunk):
+            end = min(len(x), start + chunk)
+            lo = max(0, start - context)
+            hi = min(len(x), end + context)
+            cleaned = denoise_segment(x[lo:hi])
+            y[start:end] = cleaned[start - lo:end - lo]
+    del x
 
     # --- 2) bramka na najgłośniejszy głos ---
     hop2 = max(1, sample_rate // 100)          # ramka co 10 ms
@@ -596,16 +618,19 @@ def clean_voice(samples, sample_rate):
         level += (goal - level) * step
         envelope[i] = level
     stats["gated_percent"] = round(float(np.mean(envelope < 0.2) * 100), 1)
-    y = y * np.repeat(envelope, hop2)[:len(y)] \
-        if n_frames * hop2 >= len(y) else np.pad(
-            y * np.repeat(envelope, hop2), (0, len(y) - n_frames * hop2),
-            mode="edge")
+    # mnożymy w miejscu po kawałku obwiedni, bez kopii całego nagrania
+    gate = np.repeat(envelope.astype(np.float32), hop2)
+    y[:len(gate)] *= gate[:len(y)]
+    if len(gate) < len(y):
+        y[len(gate):] *= gate[-1]
 
-    # --- 3) normalizacja głosu + limiter ---
+    # --- 3) normalizacja głosu + limiter, też w miejscu ---
     peak = float(np.max(np.abs(y)))
     if peak > 1e-5:
-        y = y * min(0.89 / peak, 4.0)
-    y = np.tanh(y * 1.15) / np.tanh(1.15) * 0.95
+        y *= np.float32(min(0.89 / peak, 4.0))
+    y *= np.float32(1.15)
+    np.tanh(y, out=y)
+    y *= np.float32(0.95 / np.tanh(1.15))
     out = np.clip(np.round(y * 32767), -32768, 32767).astype(np.int16)
     return out.reshape(-1, 1), stats
 
@@ -632,6 +657,8 @@ class Recorder:
         self._capture_backend = "mss"
         self._pending_frame = None
         self.frames_dropped = 0
+        self._last_written_frame = None
+        self._target_frames = 0
 
     @property
     def elapsed(self):
@@ -711,6 +738,8 @@ class Recorder:
         self._writer = FFmpegWriter(self._temp_video, width, height, FPS)
         self.frames_written = 0
         self.frames_dropped = 0
+        self._last_written_frame = None
+        self._target_frames = 0
         self.paused_total = 0.0
         self._pause_started = None
         self._stop_flag.clear()
@@ -747,52 +776,99 @@ class Recorder:
             log(f"Mikrofon niedostępny, nagrywam bez dźwięku: {exc}")
 
     def _capture_loop(self):
+        """Przechwytuj dokładnie FPS klatek na sekundę czasu nagrania.
+
+        Nie wolno polegać na samym dxcam: w video_mode get_latest_frame()
+        potrafi zwracać tę samą najnowszą klatkę natychmiast, bez czekania.
+        Poprzednia pętla brała wtedy setki klatek na sekundę, a ffmpeg
+        oznaczał każdą jako 1/30 s, więc film odtwarzał się za szybko.
+
+        Każda klatka dostaje numer wynikający z czasu aktywnego nagrywania
+        (bez pauz). Gdy komputer zgubi klatki, numer przeskakuje, a wątek
+        zapisu powtarza poprzednią klatkę. Dzięki temu długość filmu nadal
+        zgadza się z czasem rzeczywistym i dźwiękiem.
+        """
         import numpy as np
         width, height = self._size
-        if self._capture_backend == "dxgi" and self._camera is not None:
-            try:
-                if self._pending_frame is not None:
-                    self._enqueue(self._pending_frame)
-                    self._pending_frame = None
-                while not self._stop_flag.is_set():
-                    frame = self._camera.get_latest_frame()
-                    if frame is None:
-                        continue
-                    if self.state == "paused":
-                        continue  # pauza wycina czas z filmu
-                    self._enqueue(np.ascontiguousarray(
-                        frame[:height, :width, :3]))
-            except Exception:
-                if not self._stop_flag.is_set():
-                    log("Błąd przechwytywania DXGI:\n" + traceback.format_exc())
-            return
-        import mss
         interval = 1.0 / FPS
-        next_t = time.time()
-        with mss.mss() as sct:
+        active_started = time.monotonic()
+        next_deadline = active_started
+        last_index = -1
+        pause_started = None
+        sct = None
+        try:
+            if self._capture_backend != "dxgi" or self._camera is None:
+                import mss
+                sct = mss.mss()
             while not self._stop_flag.is_set():
+                now = time.monotonic()
                 if self.state == "paused":
-                    time.sleep(0.05)
-                    next_t = time.time()
+                    if pause_started is None:
+                        pause_started = now
+                    self._stop_flag.wait(0.01)
                     continue
-                shot = sct.grab(self._monitor)
-                frame = np.asarray(shot)[:, :, :3][:, :, ::-1]  # BGRA -> RGB
-                self._enqueue(np.ascontiguousarray(frame))
-                next_t += interval
-                delay = next_t - time.time()
-                if delay > 0:
-                    time.sleep(delay)
-                elif delay < -0.5:
-                    next_t = time.time()
+                if pause_started is not None:
+                    # Pauza nie istnieje na filmie: przesuwamy całą oś czasu.
+                    paused_for = now - pause_started
+                    active_started += paused_for
+                    next_deadline += paused_for
+                    pause_started = None
+                    now = time.monotonic()
+                if now < next_deadline:
+                    self._stop_flag.wait(min(next_deadline - now, 0.01))
+                    continue
+
+                if self._pending_frame is not None:
+                    frame = self._pending_frame
+                    self._pending_frame = None
+                elif sct is None:
+                    raw = self._camera.get_latest_frame()
+                    if raw is None:
+                        self._stop_flag.wait(0.005)
+                        continue
+                    frame = np.ascontiguousarray(raw[:height, :width, :3])
+                else:
+                    shot = sct.grab(self._monitor)
+                    frame = np.ascontiguousarray(
+                        np.asarray(shot)[:, :, :3][:, :, ::-1])  # BGRA -> RGB
+
+                captured_at = time.monotonic()
+                frame_index = int((captured_at - active_started) * FPS)
+                frame_index = max(last_index + 1, frame_index)
+                self._enqueue((frame_index, frame))
+                last_index = frame_index
+                # Następny termin licz od osi czasu, nie od końca pobrania.
+                # Przy opóźnieniu nie robimy serii klatek naraz: pominięte
+                # numery uzupełni wątek zapisu powtórką poprzedniej klatki.
+                next_deadline = active_started + (frame_index + 1) * interval
+        except Exception:
+            if not self._stop_flag.is_set():
+                log("Błąd przechwytywania:\n" + traceback.format_exc())
+        finally:
+            if sct is not None:
+                try:
+                    sct.close()
+                except Exception:
+                    pass
 
     def _write_loop(self):
+        expected_index = 0
         while not self._stop_flag.is_set() or not self._queue.empty():
             try:
-                frame = self._queue.get(timeout=0.2)
+                frame_index, frame = self._queue.get(timeout=0.2)
             except queue.Empty:
                 continue
+            # Zgubione/opóźnione klatki zastępujemy powtórką poprzedniej,
+            # zamiast skracać film i przyspieszać odtwarzanie.
+            while expected_index < frame_index \
+                    and self._last_written_frame is not None:
+                self._writer.append_data(self._last_written_frame)
+                self.frames_written += 1
+                expected_index += 1
             self._writer.append_data(frame)
             self.frames_written += 1
+            expected_index = max(expected_index, frame_index + 1)
+            self._last_written_frame = frame
 
     def pause(self):
         if self.state == "recording":
@@ -809,6 +885,7 @@ class Recorder:
         """Stop + outro + dźwięk w wątku roboczym; done_callback(ścieżka|błąd)."""
         if self.state not in ("recording", "paused"):
             return
+        self._target_frames = max(1, round(self.elapsed * FPS))
         self.state = "finishing"
         threading.Thread(target=self._finish, args=(settings, done_callback),
                          daemon=True).start()
@@ -835,6 +912,13 @@ class Recorder:
                 except Exception:
                     pass
                 self._audio_stream = None
+
+            # Ostatnia klatka mogła nie zdążyć przed stopem. Uzupełnij film
+            # do czasu aktywnego nagrywania, żeby tempo i dźwięk się zgadzały.
+            while self.frames_written < self._target_frames \
+                    and self._last_written_frame is not None:
+                self._writer.append_data(self._last_written_frame)
+                self.frames_written += 1
 
             if settings.get("outro_enabled", True):
                 self.on_status("Doklejam outro…")
@@ -1435,6 +1519,19 @@ def self_test():
     assert not np.any(silent), "cisza ma zostać ciszą"
     short, _ = clean_voice(np.zeros((100, 1), dtype=np.int16), rate)
     assert short.shape == (100, 1)
+    # długie nagranie liczy się kawałkami (30 s), tło ma zniknąć też
+    # za granicą kawałka, a głos zostać
+    t_long = np.arange(rate * 65) / rate
+    long_mixed = 0.07 * np.sin(2 * np.pi * 300 * t_long)
+    long_mixed[rate * 40:rate * 45] += \
+        0.55 * np.sin(2 * np.pi * 180 * t_long[rate * 40:rate * 45])
+    long_mixed = np.clip(long_mixed * 32767, -32768, 32767).astype(np.int16)
+    long_cleaned, _ = clean_voice(long_mixed.reshape(-1, 1), rate)
+    assert long_cleaned.shape == long_mixed.reshape(-1, 1).shape
+    assert seg_rms_db(long_cleaned.reshape(-1), 32, 38) \
+        < seg_rms_db(long_mixed, 32, 38) - 12
+    assert seg_rms_db(long_cleaned.reshape(-1), 41, 44) \
+        > seg_rms_db(long_cleaned.reshape(-1), 32, 38) + 20
 
     # v2.0 beta: overlay niewidoczny na nagraniu, małe aktualne bindy
     assert WDA_EXCLUDEFROMCAPTURE == 0x11
@@ -1462,10 +1559,60 @@ def self_test():
 
     recorder = Recorder(lambda _t: None)
     assert recorder._capture_backend == "mss"
-    recorder._enqueue("a")
-    assert recorder._queue.get_nowait() == "a"
+    recorder._enqueue((0, "a"))
+    assert recorder._queue.get_nowait() == (0, "a")
+
+    # Regresja tempa: dxcam w video_mode może zwracać klatki natychmiast.
+    # Pętla przechwytywania ma sama trzymać 30 fps, inaczej ffmpeg oznaczy
+    # setki klatek jako kolejne 1/30 s i film będzie odtwarzany za szybko.
+    class InstantCamera:
+        def __init__(self):
+            self.calls = 0
+
+        def get_latest_frame(self):
+            self.calls += 1
+            return np.full((4, 6, 3), self.calls % 255, dtype=np.uint8)
+
+    paced = Recorder(lambda _t: None)
+    paced.state = "recording"
+    paced._capture_backend = "dxgi"
+    paced._camera = InstantCamera()
+    paced._size = (6, 4)
+    capture_thread = threading.Thread(target=paced._capture_loop, daemon=True)
+    started = time.monotonic()
+    capture_thread.start()
+    time.sleep(0.36)
+    paced._stop_flag.set()
+    capture_thread.join(timeout=2)
+    capture_seconds = time.monotonic() - started
+    captured = []
+    while not paced._queue.empty():
+        captured.append(paced._queue.get_nowait())
+    assert not capture_thread.is_alive(), "pętla przechwytywania nie stanęła"
+    assert 8 <= len(captured) <= 13, (len(captured), capture_seconds)
+    assert [index for index, _frame in captured] == list(range(len(captured)))
+
+    # Zgubione numery klatek mają być powtórką poprzedniej, nie skróceniem
+    # filmu. Indeksy 0, 3, 4 oznaczają więc dokładnie 5 klatek po 1/30 s.
+    class FakeWriter:
+        def __init__(self):
+            self.frames = []
+
+        def append_data(self, frame):
+            self.frames.append(frame)
+
+    writer_recorder = Recorder(lambda _t: None)
+    writer_recorder._writer = FakeWriter()
+    for index in (0, 3, 4):
+        writer_recorder._enqueue(
+            (index, np.full((2, 2, 3), index, dtype=np.uint8)))
+    writer_recorder._stop_flag.set()
+    writer_recorder._write_loop()
+    assert writer_recorder.frames_written == 5
+    assert [int(frame[0, 0, 0]) for frame in writer_recorder._writer.frames] \
+        == [0, 0, 0, 3, 4]
     print("BananYT v3.0 beta self-test: OK bindy, overlay, tłumienie tła, "
-          "ustawienia, outro 5 s")
+          "tempo 30 fps, ustawienia, outro 5 s")
     return 0
 
 
