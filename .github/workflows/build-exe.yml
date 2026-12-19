@@ -41,26 +41,27 @@ jobs:
           $p.Refresh()
           if ($p.ExitCode -ne 0) { throw "exe self-test failed: $($p.ExitCode)" }
           if ((Get-Item dist/BananYT.exe).Length -lt 10MB) { throw "exe too small" }
-      - name: Publish to Releases v2.0-beta
+      - name: Publish to Releases v3.0-beta
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v2.0-beta
-          name: BananYT v2.0 beta
+          tag_name: v3.0-beta
+          name: BananYT v3.0 beta
           prerelease: true
           files: dist/BananYT.exe
           body: |
-            BananYT v2.0 beta — super nagrywacz ekranu z animowanym outro 🍌🎬
+            BananYT v3.0 beta — super nagrywacz ekranu z animowanym outro 🍌🎬
 
             💻 Komputer: pobierz BananYT.exe i uruchom, nic nie trzeba instalować.
             Ustaw bindy start / pauza / wznowienie / stop, wpisz nick,
             wybierz grafikę kanału i zaznacz elementy outro.
             Film MP4 zapisuje się w Wideo\BananYT.
 
-            Nowość v2.0 beta: mała prześwitująca tabelka w prawym górnym rogu
-            pokazuje migającą kropkę, „Nagrywanie” i czas, „Pauza” albo
-            „Zakończono”, a pod spodem małymi literami Twoje aktualne bindy,
-            np. F10 pauza • F11 wznów • F12 stop. Tabelkę widzisz w grze,
-            ale na nagraniu jej nie ma, jakby nie istniała.
+            Nowość v3.0 beta: 🎙 tłumienie odgłosów w tle. Ktoś gada
+            w tle? Program przycina cichsze głosy i szumy pokoju, a na
+            filmie zostaje tylko Twój najgłośniejszy głos. Włączone od
+            razu, można wyłączyć w oknie programu.
+            Z v2.0 beta zostaje mała prześwitująca tabelka w prawym
+            górnym rogu z czasem i małymi bindami, niewidoczna na filmie.
 
             Po stopie program sam dokleja 5-sekundowe outro
             „Subskrybuj po więcej!” (można je wyłączyć w ustawieniach).
