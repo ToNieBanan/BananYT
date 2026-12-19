@@ -1611,7 +1611,7 @@ def self_test():
     assert writer_recorder.frames_written == 5
     assert [int(frame[0, 0, 0]) for frame in writer_recorder._writer.frames] \
         == [0, 0, 0, 3, 4]
-    print("BananYT v3.0 beta self-test: OK bindy, overlay, tłumienie tła, "
+    print("BananYT v3.0 beta self-test: OK bindy, overlay, tlumienie tla, "
           "tempo 30 fps, ustawienia, outro 5 s")
     return 0
 
