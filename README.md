@@ -1,4 +1,4 @@
-# BananYT v2.0 beta 🍌🎬
+# BananYT v3.0 beta 🍌🎬
 
 Super nagrywacz ekranu na Windows z animowanym outro na YouTube, robiony pod Minecrafta.
 Mega ładne, proste GUI — mało szczegółów, wszystko pod ręką.
@@ -31,9 +31,17 @@ Zaznaczony „Nagrywaj też mikrofon” nagrywa głos z mikrofonu.
 Jeśli mikrofon jest niedostępny, film zapisze się bez dźwięku,
 a powód znajdziesz w `bananyt-log.txt` obok programu.
 
+**🎙 Tłum odgłosy w tle — słychać tylko mnie** (nowość v3.0 beta,
+włączone od razu): ktoś gada w tle, słychać szum pokoju albo
+klawiaturę? Po stopie program czyści dźwięk: denoise zdejmuje
+stały szum, a bramka przepuszcza tylko najgłośniejszy głos przy
+mikrofonie i przycina resztę. Na filmie zostajesz tylko Ty.
+Można wyłączyć odznaczeniem w oknie programu. Czyszczenie dzieje
+się po nagraniu, więc nie zabiera mocy Minecraftowi.
+
 ## Pobieranie
 
-💻 Komputer: pobierz `BananYT.exe` z zakładki **Releases v2.0 beta** i uruchom.
+💻 Komputer: pobierz `BananYT.exe` z zakładki **Releases v3.0 beta** i uruchom.
 Nic nie trzeba instalować.
 
 © ToNieBanan

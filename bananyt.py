@@ -23,7 +23,7 @@ from datetime import datetime
 from pathlib import Path
 
 APP_NAME = "BananYT"
-VERSION = "2.0 beta"
+VERSION = "3.0 beta"
 FPS = 30
 OUTRO_SECONDS = 5
 
@@ -60,6 +60,7 @@ DEFAULT_SETTINGS = {
     "outro_elements": {"sub": True, "like": True, "bell": True,
                        "comment": False, "share": False},
     "microphone": True,
+    "voice_cleanup": True,
 }
 
 
@@ -523,6 +524,92 @@ class FFmpegWriter:
         self._proc = None
 
 
+def clean_voice(samples, sample_rate):
+    """Tłumienie odgłosów w tle: zostaje najgłośniejszy głos (Mateusza).
+
+    Ktoś gadający w tle jest ciszej niż głos przy mikrofonie, więc:
+    1) denoise spektralny (STFT) zdejmuje stały szum pokoju/klawiatury,
+       widmo szumu szacowane z najcichszych fragmentów nagrania,
+    2) adaptacyjna bramka szumów przepuszcza tylko fragmenty bliskie
+       najgłośniejszemu głosowi, resztę ścina o ok. 30 dB (z hangoverem,
+       żeby nie ucinać końcówek słów),
+    3) normalizacja głośności głosu z limiterem.
+
+    Zwraca (próbki int16 mono, statystyki do logu). Czysty numpy, bez
+    dodatkowych zależności, działa po stopie, więc nie obciąża gry.
+    """
+    import numpy as np
+    x = np.asarray(samples, dtype=np.float64).reshape(-1) / 32768.0
+    stats = {"gated_percent": 0.0, "threshold_db": None}
+    if x.size < sample_rate // 4 or not np.any(np.abs(x) > 1e-5):
+        return np.asarray(samples, dtype=np.int16).reshape(-1, 1), stats
+
+    # --- 1) denoise spektralny ---
+    win, hop = 1024, 256
+    window = np.hanning(win)
+    padded = np.pad(x, win // 2, mode="reflect")
+    frames = np.lib.stride_tricks.sliding_window_view(padded, win)[::hop]
+    spectrum = np.fft.rfft(frames * window, axis=1)
+    magnitude = np.abs(spectrum)
+    frame_rms = np.sqrt(np.mean(frames ** 2, axis=1) + 1e-12)
+    quiet = frame_rms <= np.percentile(frame_rms, 20)
+    noise_mag = np.median(magnitude[quiet], axis=0) if quiet.any() \
+        else np.median(magnitude, axis=0)
+    gain = np.maximum(1.0 - 1.6 * noise_mag / (magnitude + 1e-9), 0.07)
+    # wygładzenie wzmocnienia w czasie i częstotliwości (mniej artefaktów)
+    gain = (np.roll(gain, 1, axis=0) + 2 * gain + np.roll(gain, -1, axis=0)) / 4
+    gain = (np.roll(gain, 1, axis=1) + 2 * gain + np.roll(gain, -1, axis=1)) / 4
+    freqs = np.fft.rfftfreq(win, 1.0 / sample_rate)
+    gain[:, freqs < 70] *= 0.1      # dudnienie, stukanie biurka
+    gain[:, freqs > 9000] *= 0.3    # syki poza pasmem głosu
+    cleaned_frames = np.fft.irfft(spectrum * gain, n=win, axis=1) * window
+    y = np.zeros(len(padded))
+    norm = np.zeros(len(padded))
+    for i, frame in enumerate(cleaned_frames):
+        start = i * hop
+        y[start:start + win] += frame
+        norm[start:start + win] += window ** 2
+    y = (y / np.maximum(norm, 1e-9))[win // 2:win // 2 + len(x)]
+
+    # --- 2) bramka na najgłośniejszy głos ---
+    hop2 = max(1, sample_rate // 100)          # ramka co 10 ms
+    n_frames = max(1, len(y) // hop2)
+    blocks = y[:n_frames * hop2].reshape(n_frames, hop2)
+    rms_db = 20 * np.log10(np.sqrt(np.mean(blocks ** 2, axis=1)) + 1e-9)
+    noise_db = float(np.percentile(rms_db, 10))
+    loud_db = float(np.percentile(rms_db, 95))
+    threshold_db = min(max(noise_db + 12.0, loud_db - 16.0), loud_db - 8.0)
+    stats["threshold_db"] = round(threshold_db, 1)
+    above = rms_db >= threshold_db
+    # hangover 200 ms: nie ucinamy końcówek słów Mateusza
+    hang = np.convolve(above.astype(np.int32), np.ones(41, dtype=np.int32),
+                       mode="same") > 0
+    # miękkie przejście: pełne przejście powyżej progu, -30 dB poniżej
+    t = np.clip((rms_db - (threshold_db - 6.0)) / 6.0, 0.0, 1.0)
+    target = 0.03 + 0.97 * (t * t * (3 - 2 * t))
+    target = np.where(hang, np.maximum(target, 0.85), target)
+    # obwiednia: szybkie otwarcie, wolne zamykanie (bez trzasków)
+    envelope = np.empty_like(target)
+    level = target[0]
+    for i, goal in enumerate(target):
+        step = 0.5 if goal > level else 0.06
+        level += (goal - level) * step
+        envelope[i] = level
+    stats["gated_percent"] = round(float(np.mean(envelope < 0.2) * 100), 1)
+    y = y * np.repeat(envelope, hop2)[:len(y)] \
+        if n_frames * hop2 >= len(y) else np.pad(
+            y * np.repeat(envelope, hop2), (0, len(y) - n_frames * hop2),
+            mode="edge")
+
+    # --- 3) normalizacja głosu + limiter ---
+    peak = float(np.max(np.abs(y)))
+    if peak > 1e-5:
+        y = y * min(0.89 / peak, 4.0)
+    y = np.tanh(y * 1.15) / np.tanh(1.15) * 0.95
+    out = np.clip(np.round(y * 32767), -32768, 32767).astype(np.int16)
+    return out.reshape(-1, 1), stats
+
+
 class Recorder:
     def __init__(self, on_status):
         self.on_status = on_status
@@ -538,6 +625,7 @@ class Recorder:
         self._audio_chunks = []
         self._audio_stream = None
         self._audio_rate = 44100
+        self._voice_cleanup = True
         self.output_path = None
         self._temp_video = None
         self._camera = None
@@ -609,7 +697,8 @@ class Recorder:
             except queue.Full:
                 pass
 
-    def start(self, output_path, use_microphone=True):
+    def start(self, output_path, use_microphone=True, voice_cleanup=True):
+        self._voice_cleanup = voice_cleanup
         self.output_path = Path(output_path)
         self.output_path.parent.mkdir(parents=True, exist_ok=True)
         self._temp_video = self.output_path.with_suffix(".tmp.mp4")
@@ -788,6 +877,15 @@ class Recorder:
         import numpy as np
         wav_path = self.output_path.with_suffix(".tmp.wav")
         audio = np.concatenate(self._audio_chunks, axis=0)
+        if getattr(self, "_voice_cleanup", True):
+            try:
+                audio, stats = clean_voice(audio, self._audio_rate)
+                log("Czyszczenie głosu: tłumienie tła, próg bramki "
+                    f"{stats['threshold_db']} dB, przyciszone "
+                    f"{stats['gated_percent']}% nagrania")
+            except Exception:
+                log("Czyszczenie głosu nie wyszło, zostawiam oryginał:\n"
+                    + traceback.format_exc())
         with wave.open(str(wav_path), "wb") as wav:
             wav.setnchannels(1)
             wav.setsampwidth(2)
@@ -858,6 +956,7 @@ def run_gui():
     timer_var = tk.StringVar(value="00:00")
     nick_var = tk.StringVar(value=settings.get("nick", ""))
     mic_var = tk.BooleanVar(value=settings.get("microphone", True))
+    cleanup_var = tk.BooleanVar(value=settings.get("voice_cleanup", True))
     outro_var = tk.BooleanVar(value=settings.get("outro_enabled", True))
     element_vars = {k: tk.BooleanVar(value=settings["outro_elements"].get(k, False))
                     for k, _ in OUTRO_ELEMENTS}
@@ -867,6 +966,7 @@ def run_gui():
     def persist():
         settings["nick"] = nick_var.get()
         settings["microphone"] = mic_var.get()
+        settings["voice_cleanup"] = cleanup_var.get()
         settings["outro_enabled"] = outro_var.get()
         settings["outro_elements"] = {k: v.get() for k, v in element_vars.items()}
         save_settings(settings)
@@ -1048,7 +1148,8 @@ def run_gui():
             return
         persist()
         try:
-            recorder.start(default_output_path(), use_microphone=mic_var.get())
+            recorder.start(default_output_path(), use_microphone=mic_var.get(),
+                           voice_cleanup=cleanup_var.get())
         except Exception as exc:
             log("Start nie wyszedł:\n" + traceback.format_exc())
             messagebox.showerror(APP_NAME, f"Nie udało się zacząć nagrywania:\n{exc}")
@@ -1107,7 +1208,14 @@ def run_gui():
     buttons["stop"] = make_button(btn_row, "■ STOP", "#8a1f33", do_stop)
     tk.Checkbutton(rec_card, text="Nagrywaj też mikrofon", variable=mic_var,
                    bg=CARD, fg=FG, selectcolor=BUTTON, activebackground=CARD,
-                   font=("Segoe UI", 11), command=persist).pack(pady=(0, 10))
+                   font=("Segoe UI", 11), command=persist).pack()
+    tk.Checkbutton(rec_card, text="🎙 Tłum odgłosy w tle — słychać tylko mnie",
+                   variable=cleanup_var, bg=CARD, fg=FG, selectcolor=BUTTON,
+                   activebackground=CARD, font=("Segoe UI", 11),
+                   command=persist).pack()
+    tk.Label(rec_card, text="Ktoś gada w tle? Program przycina cichsze głosy "
+                            "i szumy, zostaje Twój najgłośniejszy głos.",
+             bg=CARD, fg=MUTED, font=("Segoe UI", 9)).pack(pady=(0, 10))
 
     # bindy
     bind_card = card("⌨ Bindy (działają wszędzie, też w grze)")
@@ -1299,8 +1407,36 @@ def self_test():
     Image.fromarray(frames[-1]).save(buffer, format="PNG")
     assert buffer.tell() > 1000, "klatka outro nie koduje się do PNG"
 
+    # v3.0 beta: tłumienie odgłosów w tle, zostaje najgłośniejszy głos
+    assert VERSION == "3.0 beta"
+    assert DEFAULT_SETTINGS["voice_cleanup"] is True
+    rate = 44100
+    t = np.arange(rate * 4) / rate
+    rng = np.random.default_rng(7)
+    background = 0.07 * np.sin(2 * np.pi * 300 * t) \
+        + 0.015 * rng.standard_normal(len(t))   # ktoś gada w tle + szum
+    mine = np.zeros(len(t))
+    mine[rate:2 * rate] = 0.55 * np.sin(2 * np.pi * 180 * t[rate:2 * rate])
+    mine[3 * rate:] = 0.5 * np.sin(2 * np.pi * 220 * t[3 * rate:])
+    mixed = np.clip((mine + background) * 32767, -32768, 32767).astype(np.int16)
+    cleaned, stats = clean_voice(mixed.reshape(-1, 1), rate)
+    assert cleaned.shape == mixed.reshape(-1, 1).shape
+    assert cleaned.dtype == np.int16
+    def seg_rms_db(arr, a, b):
+        seg = arr[int(a * rate):int(b * rate)].astype(np.float64) / 32768
+        return 20 * np.log10(np.sqrt(np.mean(seg ** 2)) + 1e-9)
+    bg_before = seg_rms_db(mixed, 0.2, 0.8)      # samo tło
+    bg_after = seg_rms_db(cleaned.reshape(-1), 0.2, 0.8)
+    assert bg_after < bg_before - 12, (bg_before, bg_after)
+    voice_after = seg_rms_db(cleaned.reshape(-1), 1.2, 1.8)  # głos Mateusza
+    assert voice_after > bg_after + 20, (voice_after, bg_after)
+    assert stats["gated_percent"] > 10, stats
+    silent, _ = clean_voice(np.zeros((rate, 1), dtype=np.int16), rate)
+    assert not np.any(silent), "cisza ma zostać ciszą"
+    short, _ = clean_voice(np.zeros((100, 1), dtype=np.int16), rate)
+    assert short.shape == (100, 1)
+
     # v2.0 beta: overlay niewidoczny na nagraniu, małe aktualne bindy
-    assert VERSION == "2.0 beta"
     assert WDA_EXCLUDEFROMCAPTURE == 0x11
     if sys.platform != "win32":
         assert exclude_window_from_capture(123) is False
@@ -1328,7 +1464,8 @@ def self_test():
     assert recorder._capture_backend == "mss"
     recorder._enqueue("a")
     assert recorder._queue.get_nowait() == "a"
-    print("BananYT v2.0 beta self-test: OK bindy, overlay, ustawienia, outro 5 s")
+    print("BananYT v3.0 beta self-test: OK bindy, overlay, tłumienie tła, "
+          "ustawienia, outro 5 s")
     return 0
 
 
